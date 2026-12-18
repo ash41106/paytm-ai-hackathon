@@ -15,12 +15,47 @@ export class ApiError extends Error {
 }
 
 let currentRole: Role = 'MERCHANT'
+let currentMerchant: SubjectId = 'kirana_ramesh'
 export const setRole = (r: Role) => { currentRole = r }
+export const setPrincipal = (id: SubjectId) => { currentMerchant = id }
 
-async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, role?: Role): Promise<T> {
+/* ---------- demo login (F7) ----------
+ * The server ignores any X-Role header; every call carries a short-lived JWT for the person acting.
+ * The demo persona picker logs in with the demo PIN behind the scenes so the demo stays one click.
+ * In production the Paytm app session / OIDC issues the token and the demo login endpoint is disabled. */
+const DEMO_PIN = '1234'
+const SUBJECTS = ['kirana_ramesh', 'electronics_priya', 'fraud_vikram', 'consumer_arjun'] as const
+const tokens = new Map<string, { token: string; exp: number }>()
+export const STAFF = 'risk.officer.1'
+export const STAFF_2 = 'risk.officer.2'
+
+async function tokenFor(user: string): Promise<string> {
+  const hit = tokens.get(user)
+  if (hit && hit.exp > Date.now() + 30_000) return hit.token
+  const res = await fetch('/api/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: user, pin: DEMO_PIN }),
+  })
+  if (!res.ok) throw new ApiError(res.status, 'Demo login failed')
+  const j = await res.json() as { access_token: string; expires_in: number }
+  tokens.set(user, { token: j.access_token, exp: Date.now() + j.expires_in * 1000 })
+  return j.access_token
+}
+
+/** Who acts: staff when the Risk Officer view is on; otherwise the data principal named in the call (own data). */
+function actor(path: string, body: unknown, as?: string): string {
+  if (as) return as
+  if (currentRole === 'RISK_OFFICER') return STAFF
+  const b = (body ?? {}) as Record<string, unknown>
+  const inBody = ['merchant_id', 'user_id', 'subject_id'].map((k) => b[k]).find((v) => SUBJECTS.includes(v as never))
+  const inPath = SUBJECTS.find((s) => path.includes(`/${s}`) || path.includes(`=${s}`))
+  return (inBody as string | undefined) ?? inPath ?? currentMerchant
+}
+
+async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, as?: string): Promise<T> {
+  const token = await tokenFor(actor(path, body, as))
   const res = await fetch(path, {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-Role': role ?? currentRole },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await res.json().catch(() => ({}))
@@ -41,9 +76,10 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, 
 
 export const api = {
   personas: () => request<Persona[]>('GET', '/api/personas'),
-  consent: (id: SubjectId) => request<ConsentStatus>('GET', `/api/consent/${id}`),
-  toggleConsent: (subject_id: SubjectId, action: 'grant' | 'revoke') =>
-    request<ConsentStatus>('POST', '/api/consent/toggle', { subject_id, action }),
+  consent: (id: SubjectId) => request<ConsentStatus>('GET', `/api/consent/${id}`, undefined, id),
+  toggleConsent: (subject_id: SubjectId, action: 'grant' | 'revoke') =>  // only the principal's own token may do this
+    request<ConsentStatus>('POST', '/api/consent/toggle', { subject_id, action, notice_version: 'v1.0', language: 'en', channel: 'app' }, subject_id),
+
   analyze: (id: MerchantId) => request<Analysis>('GET', `/api/merchant/${id}/analyze`),
   flexSim: (merchant_id: MerchantId, flex_pct: number, principal?: number, apr_pct?: number) =>
     request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}), ...(apr_pct ? { apr_pct } : {}) }),
@@ -62,8 +98,12 @@ export const api = {
   checkoutAccept: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments: number, kfs_acknowledged: boolean, idempotency_key: string) =>
     request<CheckoutAcceptResult>('POST', '/api/checkout/accept',
       { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments, kfs_acknowledged, idempotency_key }),
-  // demo reset is a privileged action: sent as RISK_OFFICER (the backend also allows it in PULSE_DEMO_MODE with consent)
-  checkoutReset: () => request<{ user_id: string; loans_removed: number }>('POST', '/api/checkout/reset', { user_id: 'consumer_arjun' }, 'RISK_OFFICER'),
+  // demo reset is privileged and maker-checker: officer 1 requests, a different officer 2 approves (both demo logins)
+  checkoutReset: async () => {
+    const r1 = await request<{ approval_id: number }>('POST', '/api/checkout/reset', { user_id: 'consumer_arjun' }, STAFF)
+    return request<{ user_id: string; loans_removed: number }>('POST', '/api/checkout/reset',
+      { user_id: 'consumer_arjun', approval_id: r1.approval_id }, STAFF_2)
+  },
   economics: (input: EconomicsInput) => request<Economics>('POST', '/api/economics/simulate', input),
   fraudGraph: (id: MerchantId) => request<FraudGraph>('GET', `/api/risk/fraud-graph?merchant_id=${id}`),
   merchantForecast: (id: MerchantId, opening_cash?: number) =>

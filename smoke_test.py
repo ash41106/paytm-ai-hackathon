@@ -2,14 +2,47 @@
 import json, sys, urllib.request, urllib.error
 import os
 B = os.environ.get("PULSE_API", "http://localhost:8000")
-def call(method, path, body=None, role="MERCHANT"):
-    req = urllib.request.Request(B + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Content-Type": "application/json", "X-Role": role})
+SUBJECTS = ("kirana_ramesh", "electronics_priya", "fraud_vikram", "consumer_arjun")
+TOKENS: dict = {}
+
+
+def _raw(method, path, body=None, token=None):
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(B + path, method=method, data=json.dumps(body).encode() if body is not None else None, headers=h)
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
+
+
+def tok(user):
+    """Demo login (F7): the server ignores X-Role; every call carries the caller's own JWT."""
+    if user not in TOKENS:
+        TOKENS[user] = _raw("POST", "/api/auth/login", {"username": user, "pin": "1234"})[1]["access_token"]
+    return TOKENS[user]
+
+
+def call(method, path, body=None, role="MERCHANT", as_user=None):
+    import re
+    user = as_user or ("risk.officer.1" if role == "RISK_OFFICER" else None)
+    if not user:
+        m = re.search(r"/api/(?:merchant|kfs|consent/nudge|consent|forecast)/([a-z_]+)", path)
+        user = m.group(1) if m and m.group(1) in SUBJECTS else None
+        if not user and isinstance(body, dict):
+            user = next((body[k] for k in ("merchant_id", "user_id", "subject_id") if body.get(k) in SUBJECTS), None)
+        m = re.search(r"user_id=([a-z_]+)", path)
+        user = user or (m.group(1) if m else "kirana_ramesh")
+    return _raw(method, path, body, tok(user))
+
+
+def two_officer(path, body):
+    c, r = call("POST", path, body, as_user="risk.officer.1")
+    return call("POST", path, {**body, "approval_id": r.get("approval_id")}, as_user="risk.officer.2")
+
+
 fails = 0
 def check(name, cond, extra=""):
     global fails
@@ -32,7 +65,7 @@ c, r = call("GET", "/api/kfs/kirana_ramesh/hero_fincorp?flex_pct=8"); check("kfs
 c, r = call("GET", "/api/kfs/kirana_ramesh/aditya_birla?flex_pct=8"); kh = r.get("kfs_sha256", "0" * 64)
 c, r = call("POST", "/api/kfs/accept", {"merchant_id": "kirana_ramesh", "lender_id": "aditya_birla", "flex_pct": 8, "cooling_off_acknowledged": True, "kfs_sha256": kh}); check("kfs accept (hash-bound)", c == 200, r.get("message"))
 c, r = call("POST", "/api/kfs/accept", {"merchant_id": "kirana_ramesh", "lender_id": "aditya_birla", "flex_pct": 8, "cooling_off_acknowledged": False, "kfs_sha256": kh}); check("kfs accept w/o cooling-off -> 422", c == 422)
-call("POST", "/api/checkout/reset", {"user_id": "consumer_arjun"}, role="RISK_OFFICER")
+two_officer("/api/checkout/reset", {"user_id": "consumer_arjun"})
 c, r = call("GET", "/api/checkout/preapproved?user_id=consumer_arjun")
 check("checkout pre-approved line", c == 200 and r["pre_approved"], f"line={r.get('credit_line_inr')} balance={r.get('available_balance')}")
 for cat, amt in [("Electricity Bill", 12000), ("Flight Booking", 15500), ("Hospital", 20000)]:
@@ -47,12 +80,16 @@ check("checkout accept w/o KFS ack -> 422", call("POST", "/api/checkout/accept",
 c, r = call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": True}); check("checkout accept", c == 200 and r["loan_id"].startswith("CHK-"), f"{r.get('loan_id')} cooling-off to {r.get('cooling_off_ends')}")
 c, r = call("POST", "/api/checkout/evaluate", {"user_id": "consumer_arjun", "merchant_category": "Flight Booking", "checkout_amount": 15500})
 check("checkout 2nd loan sees exposure", c == 200 and r["signals"]["existing_monthly_emi"] > 0, f"{r['decision']} counter={(r.get('counter_offer') or {}).get('type')}")
-call("POST", "/api/checkout/reset", {"user_id": "consumer_arjun"}, role="RISK_OFFICER")
+two_officer("/api/checkout/reset", {"user_id": "consumer_arjun"})
 c, r = call("POST", "/api/economics/simulate", {"active_soundbox_merchants": 3000000, "eligible_pct": 35, "offer_conversion_pct": 12, "avg_loan_ticket_inr": 75000, "flex_edi_npa_reduction_bps": 180, "fraud_graph_prevention_pct": 85})
 check("economics", c == 200, str(r.get("kpis", {}).get("annual_net_revenue_cr")) + " Cr")
 check("economics negative -> 422", call("POST", "/api/economics/simulate", {"avg_loan_ticket_inr": -5})[0] == 422)
 check("flex pct 50 -> 422", call("POST", "/api/flex-edi/simulate", {"merchant_id": "kirana_ramesh", "flex_pct": 50})[0] == 422)
 check("RBAC merchant audit -> 403", call("GET", "/api/risk/audit-logs")[0] == 403)
+check("anonymous risk call -> 401 (X-Role ignored)", _raw("GET", "/api/risk/audit-logs")[0] == 401)
+check("IDOR: Ramesh token on Priya -> 403", _raw("GET", "/api/merchant/electronics_priya/analyze", token=tok("kirana_ramesh"))[0] == 403)
+c, r = call("POST", "/api/risk/audit/checkpoint", role="RISK_OFFICER"); check("audit checkpoint signed", c == 200 and bool(r.get("hmac")))
+c, r = call("GET", "/api/risk/audit/verify", role="RISK_OFFICER"); check("audit anchored to checkpoint", c == 200 and r.get("anchored") is True)
 c, r = call("GET", "/api/risk/audit-logs", role="RISK_OFFICER"); check("audit logs risk", c == 200 and r["chain"]["valid"], f"rows={r['chain']['rows']}")
 c, r = call("GET", "/api/risk/fraud-graph?merchant_id=fraud_vikram", role="RISK_OFFICER")
 check("fraud graph", c == 200 and any(e["is_suspicious"] for e in r["graph"]["edges"]), f"nodes={len(r['graph']['nodes'])}")

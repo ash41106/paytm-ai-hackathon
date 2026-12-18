@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity, BadgeIndianRupee, ChevronDown, Lock, ShieldCheck, ShieldOff, ShoppingCart, Store, UserCog,
 } from 'lucide-react'
-import { api, ApiError, setRole as setApiRole } from './api/client'
+import { api, ApiError, setPrincipal, setRole as setApiRole, STAFF } from './api/client'
 import type { Analysis, ConsentStatus, MerchantId, Role } from './api/types'
 import MerchantView from './components/MerchantView'
 import RiskUnderwriterView from './components/RiskUnderwriterView'
@@ -39,6 +39,7 @@ export default function App() {
 
   const load = useCallback(async (id: MerchantId) => {
     const my = ++reqId.current
+    setPrincipal(id)  // demo login as this merchant (one click)
     const stale = () => my !== reqId.current
     setLoading(true)
     setError(null)
@@ -135,8 +136,10 @@ export default function App() {
           </button>
           )}
 
-          <div className="flex items-center rounded-lg bg-white/10 p-0.5 text-xs ring-1 ring-white/20">
+          <div className="flex items-center rounded-lg bg-white/10 p-0.5 text-xs ring-1 ring-white/20"
+            title="Demo login: a signed, 30-minute token is issued for the selected person; the server ignores role headers">
             <UserCog className="mx-1.5 h-4 w-4 text-white/60" />
+            <span data-testid="signed-in-as" className="mr-1 text-[10px] text-white/60">Signed in: {role === 'RISK_OFFICER' ? STAFF : merchant}</span>
             {(['MERCHANT', 'RISK_OFFICER'] as Role[]).map((r) => (
               <button key={r} onClick={() => changeRole(r)}
                 className={`rounded-md px-2.5 py-1 font-semibold ${role === r ? 'bg-cyan text-navy' : 'text-white/70 hover:text-white'}`}>

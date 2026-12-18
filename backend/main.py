@@ -27,8 +27,9 @@ from forecast_engine import forecast_14d
 import forecast_engine
 from fraud_graph import analyze_fraud
 from scorecard_ml import apr_for, counterfactuals, decide, get_scorecard
-from security import (RateLimitMiddleware, SecurityHeadersMiddleware, get_role, mask_upi, masked_profile,
-                      require_consent, require_role)
+from security import (DEMO_PIN, DEMO_USERS, RateLimitMiddleware, SecurityHeadersMiddleware, check_owner, current_user,
+                      issue_token, mask_upi, masked_profile, require_consent, require_role, require_staff, require_user,
+                      tokenize)
 
 MERCHANT_IDS = ("kirana_ramesh", "electronics_priya", "fraud_vikram")
 MerchantId = Literal["kirana_ramesh", "electronics_priya", "fraud_vikram"]
@@ -50,7 +51,7 @@ app = FastAPI(title="Paytm PulseCredit API", version="1.0.0", lifespan=lifespan,
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RateLimitMiddleware, limit=100, window=60)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-                   allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-Role"],
+                   allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Authorization"],
                    expose_headers=["X-RateLimit-Remaining"])
 
 
@@ -61,6 +62,14 @@ class Strict(BaseModel):
 class ConsentToggle(Strict):
     subject_id: SubjectId
     action: Literal["grant", "revoke"]
+    notice_version: str = Field("v1.0", pattern=r"^v\d+\.\d+$")
+    language: Literal["en", "hi"] = "en"
+    channel: Literal["app", "soundbox", "web"] = "app"
+
+
+class Login(Strict):
+    username: Literal["kirana_ramesh", "electronics_priya", "fraud_vikram", "consumer_arjun", "risk.officer.1", "risk.officer.2"]
+    pin: str = Field(..., pattern=r"^\d{4}$")
 
 
 APR_MIN, APR_MAX = 10.0, 36.0
@@ -109,6 +118,7 @@ class CheckoutAccept(CheckoutRequest):
 
 class CheckoutReset(Strict):
     user_id: ConsumerId
+    approval_id: Optional[int] = Field(None, ge=1)
 
 
 class EconomicsRequest(Strict):
@@ -177,25 +187,60 @@ def health():
     return {"status": "ok", "model_version": sc.version, "train_auc": sc.train_auc, "audit_chain": db.verify_chain()}
 
 
+@app.post("/api/auth/login")
+def login(body: Login):
+    """DEMO login (persona picker). Disabled in production, where the Paytm app session / OIDC issues the token."""
+    if os.environ.get("PULSE_ENV", "demo").lower() == "production":
+        raise HTTPException(status_code=404, detail="Demo login is disabled in production")
+    if body.pin != DEMO_PIN:
+        db.append_audit("LOGIN_FAILED", body.username)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    u = DEMO_USERS[body.username]
+    token = issue_token(body.username, u["role"], u["merchant_id"])
+    return {"access_token": token, "token_type": "bearer", "expires_in": 1800, "sub": body.username, **u}
+
+
+@app.get("/api/auth/me")
+def whoami(user: dict = Depends(require_user)):
+    return user
+
+
+PUBLIC_PERSONA_FIELDS = ("name", "business", "city", "category", "type", "tagline", "soundbox_id")
+
+
 @app.get("/api/personas")
-def personas(role: str = Depends(get_role)):
-    return [{k: v for k, v in (masked_profile(p) if role == "RISK_OFFICER" else p).items() if k not in ("pan",)}
-            | {"pan_masked": masked_profile(p)["pan"]} for p in PERSONAS.values()]
+def personas(user: Optional[dict] = Depends(current_user)):
+    """Minimal directory for the persona picker: display fields + a pseudonymous token; no UPI, mobile or PAN.
+    A logged-in principal also gets its own masked handle."""
+    out = []
+    for pid, p in PERSONAS.items():
+        row = {k: p[k] for k in PUBLIC_PERSONA_FIELDS if k in p} | {"id": pid, "subject_token": tokenize(p["upi"])}
+        if user and (user["role"] == "RISK_OFFICER" or user.get("merchant_id") == pid):
+            row["upi_masked"] = mask_upi(p["upi"])
+        out.append(row)
+    return out
 
 
 @app.get("/api/consent/{subject_id}")
-def consent_get(subject_id: SubjectId):
+def consent_get(subject_id: SubjectId, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, subject_id)
     return db.consent_status(subject_id)
 
 
 @app.post("/api/consent/toggle")
-def consent_toggle(body: ConsentToggle):
-    return db.record_consent(body.subject_id, body.action)
+def consent_toggle(body: ConsentToggle, user: Optional[dict] = Depends(current_user)):
+    """Only the data principal's own token can grant or revoke (staff cannot consent on a merchant's behalf)."""
+    check_owner(user, body.subject_id, allow_staff=False)
+    return db.record_consent(body.subject_id, body.action, body.notice_version, body.language, body.channel, user["sub"])
 
 
 @app.get("/api/merchant/{merchant_id}/analyze")
-def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
+def analyze(merchant_id: MerchantId, user: Optional[dict] = Depends(current_user)):
     t0 = time.perf_counter()
+    check_owner(user, merchant_id)
+    if db.is_erased(merchant_id):
+        raise HTTPException(status_code=410, detail="This data principal's personal data was erased (DPDP)")
+    role = user["role"]
     consent = require_consent(merchant_id)
     uw = _underwrite(merchant_id)
     persona = PERSONAS[merchant_id]
@@ -234,7 +279,9 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
     rejection = uw["rejection"]
     return {
         "decision_id": did,
-        "merchant": masked_profile(persona) if role == "RISK_OFFICER" else {**persona, "pan": masked_profile(persona)["pan"]},
+        # the owner sees its own profile (with DPDP corrections, PAN masked); staff see masked identifiers only
+        "merchant": masked_profile(persona) if role == "RISK_OFFICER"
+        else {**persona, **db.corrections(merchant_id), "pan": masked_profile(persona)["pan"]},
         "consent": {"hash": consent["consent_hash"], "purpose_code": consent["purpose_code"], "expires_at": consent["expires_at"]},
         "features": feats,
         "fraud": fraud_public,
@@ -255,7 +302,8 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
 
 
 @app.post("/api/flex-edi/simulate")
-def flex_simulate(body: FlexSimRequest):
+def flex_simulate(body: FlexSimRequest, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, body.merchant_id)
     require_consent(body.merchant_id)
     uw = _underwrite(body.merchant_id)
     return _flex(body.merchant_id, uw, body.flex_pct, body.principal, body.apr_pct, body.tenure_days, body.floor, body.cap)
@@ -390,7 +438,8 @@ def flex_collections_run(body: CollectionsRun, role: str = Depends(require_role(
 def kfs_get(merchant_id: MerchantId, lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"],
             flex_pct: Optional[float] = None, lang: Literal["en", "hi"] = "en",
             amount: Optional[int] = Query(None, ge=1000, le=500000),
-            product: Literal["flex", "bridge"] = "flex"):
+            product: Literal["flex", "bridge"] = "flex", user: Optional[dict] = Depends(current_user)):
+    check_owner(user, merchant_id)
     if flex_pct is not None and not 5 <= flex_pct <= 15:
         raise HTTPException(status_code=422, detail="flex_pct must be between 5 and 15")
     require_consent(merchant_id)
@@ -398,9 +447,10 @@ def kfs_get(merchant_id: MerchantId, lender_id: Literal["hero_fincorp", "aditya_
 
 
 @app.post("/api/kfs/accept")
-def kfs_accept(body: KfsAccept):
+def kfs_accept(body: KfsAccept, user: Optional[dict] = Depends(current_user)):
     """Binding accept: the client sends the sha256 of the KFS it showed; the server recomputes the KFS and refuses
     (409) if anything changed. One ACTIVE sanction per merchant: a retry returns the existing sanction."""
+    check_owner(user, body.merchant_id, allow_staff=False)  # only the borrower can accept its own KFS
     consent = require_consent(body.merchant_id)
     if not body.cooling_off_acknowledged:
         raise HTTPException(status_code=422, detail="You must acknowledge the 3-day cooling-off / look-up period")
@@ -439,26 +489,46 @@ def kfs_accept(body: KfsAccept):
 
 class KfsReset(Strict):
     merchant_id: MerchantId
+    approval_id: Optional[int] = Field(None, ge=1)
+
+
+def _four_eyes(action: str, target: str, user: dict, approval_id: Optional[int]) -> dict:
+    try:
+        r = db.four_eyes(action, target, user["sub"], approval_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown approval")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    if not r["execute"]:
+        db.append_audit("APPROVAL_REQUESTED", target, decision=action, details={"approval_id": r["approval_id"], "by": user["sub"]})
+    return r
 
 
 @app.post("/api/kfs/reset")
-def kfs_reset(body: KfsReset, role: str = Depends(require_role("RISK_OFFICER"))):
-    """Demo reset: cancel the merchant's active sanction (RISK_OFFICER only, audited)."""
+def kfs_reset(body: KfsReset, user: dict = Depends(require_staff)):
+    """Cancel the merchant's active sanction: maker-checker (two different RISK_OFFICERs), audited."""
+    r = _four_eyes("KFS_RESET", body.merchant_id, user, body.approval_id)
+    if not r["execute"]:
+        return r
     n = db.cancel_sanctions(body.merchant_id)
     db.append_audit("KFS_DEMO_RESET", mask_upi(PERSONAS[body.merchant_id]["upi"]), decision="SANCTION_CANCELLED",
-                    details={"cancelled": n, "by_role": role})
-    return {"merchant_id": body.merchant_id, "cancelled": n}
+                    details={"cancelled": n, "requested_by": r["requested_by"], "approved_by": r["approved_by"]})
+    return {"merchant_id": body.merchant_id, "cancelled": n, "status": "DONE", **{k: r[k] for k in ("requested_by", "approved_by")}}
 
 
 @app.get("/api/checkout/preapproved")
-def checkout_preapproved(user_id: ConsumerId):
+def checkout_preapproved(user_id: ConsumerId, user: Optional[dict] = Depends(current_user)):
     """The pre-approved line the checkout fetches by itself when it opens (no 'apply' step)."""
+    check_owner(user, user_id)
     require_consent(user_id)
     return checkout_engine.pre_approved(user_id, db.open_consumer_loans(user_id))
 
 
 @app.post("/api/checkout/evaluate")
-def checkout_evaluate(body: CheckoutRequest):
+def checkout_evaluate(body: CheckoutRequest, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, body.user_id, allow_staff=False)
     consent = require_consent(body.user_id)
     res = checkout_engine.evaluate(body.user_id, body.merchant_category, body.checkout_amount,
                                    db.open_consumer_loans(body.user_id), body.n_instalments)
@@ -479,7 +549,8 @@ def _sanctioned(loan: dict, decision_id: str, replay: bool) -> dict:
 
 
 @app.post("/api/checkout/accept")
-def checkout_accept(body: CheckoutAccept):
+def checkout_accept(body: CheckoutAccept, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, body.user_id, allow_staff=False)
     consent = require_consent(body.user_id)
     if not body.kfs_acknowledged:
         raise HTTPException(status_code=422, detail="You must acknowledge the Key Fact Statement and the 3-day cooling-off period")
@@ -518,17 +589,26 @@ def checkout_accept(body: CheckoutAccept):
 
 
 @app.post("/api/checkout/reset")
-def checkout_reset(body: CheckoutReset, role: str = Depends(get_role)):
-    """Demo reset of the user's checkout loans. Destructive, so it is gated: a RISK_OFFICER may always reset;
-    anyone else only when the server runs with PULSE_DEMO_MODE=1 AND the user has active consent. Always audited."""
+def checkout_reset(body: CheckoutReset, user: Optional[dict] = Depends(current_user)):
+    """Demo reset of the user's checkout loans. Destructive, so it is gated: two different RISK_OFFICERs
+    (maker-checker), or the consumer itself when the server runs with PULSE_DEMO_MODE=1 and consent is active."""
     demo = os.environ.get("PULSE_DEMO_MODE") == "1"
-    if role != "RISK_OFFICER":
+    if not user:
+        raise HTTPException(status_code=401, detail="Login required")
+    approvals = {}
+    if user["role"] == "RISK_OFFICER":
+        r = _four_eyes("CHECKOUT_RESET", body.user_id, user, body.approval_id)
+        if not r["execute"]:
+            return r
+        approvals = {"requested_by": r["requested_by"], "approved_by": r["approved_by"]}
+    else:
+        check_owner(user, body.user_id, allow_staff=False)
         if not demo:
-            raise HTTPException(status_code=403, detail="RBAC: checkout reset requires RISK_OFFICER (or PULSE_DEMO_MODE=1 with active consent)")
+            raise HTTPException(status_code=403, detail="RBAC: checkout reset needs two RISK_OFFICERs (or PULSE_DEMO_MODE=1 for the consumer)")
         require_consent(body.user_id)
     n = db.reset_consumer_loans(body.user_id)
     db.append_audit("CHECKOUT_DEMO_RESET", mask_upi(PERSONAS[body.user_id]["upi"]), decision="LOANS_REMOVED",
-                    details={"loans_removed": n, "by_role": role, "demo_mode": demo})
+                    details={"loans_removed": n, "by": user["sub"], "demo_mode": demo, **approvals})
     return {"user_id": body.user_id, "loans_removed": n}
 
 
@@ -589,18 +669,22 @@ class NudgeConsent(Strict):
 
 
 @app.post("/api/consent/nudge")
-def nudge_consent(body: NudgeConsent):
+def nudge_consent(body: NudgeConsent, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, body.subject_id, allow_staff=False)
     return db.set_nudge_consent(body.subject_id, body.action == "grant")
 
 
 @app.get("/api/consent/nudge/{subject_id}")
-def nudge_consent_get(subject_id: MerchantId):
+def nudge_consent_get(subject_id: MerchantId, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, subject_id)
     return db.nudge_consent_status(subject_id)
 
 
 @app.get("/api/merchant/{merchant_id}/forecast")
-def merchant_forecast(merchant_id: MerchantId, opening_cash: Optional[float] = Query(None, ge=0, le=10_000_000)):
+def merchant_forecast(merchant_id: MerchantId, opening_cash: Optional[float] = Query(None, ge=0, le=10_000_000),
+                      user: Optional[dict] = Depends(current_user)):
     """Recompute the crunch and the offer with the merchant's own bank balance (or an Account Aggregator balance)."""
+    check_owner(user, merchant_id)
     require_consent(merchant_id)
     daily = daily_settlements(merchant_id)
     import pandas as pd
@@ -669,19 +753,37 @@ def risk_review_queue(limit: int = 50, role: str = Depends(require_role("RISK_OF
 class ReviewResolve(Strict):
     outcome: Literal["CLEAR", "DECLINE"]
     note: str = Field(..., min_length=10, max_length=500)
-    reviewer: str = Field("risk.officer", pattern=r"^[A-Za-z0-9._-]{3,40}$")
+    approval_id: Optional[int] = Field(None, ge=1)
+
+
+FOUR_EYES_CLEAR_ABOVE_INR = 100_000
 
 
 @app.post("/api/risk/review-queue/{case_id}/resolve")
-def risk_review_resolve(case_id: int, body: ReviewResolve, role: str = Depends(require_role("RISK_OFFICER"))):
+def risk_review_resolve(case_id: int, body: ReviewResolve, user: dict = Depends(require_staff)):
+    """The reviewer is the token's subject. CLEAR of a merchant whose policy exposure exceeds ₹1 lakh needs a second,
+    different RISK_OFFICER (maker-checker)."""
+    case = next((c for c in db.list_reviews(500) if c["id"] == case_id), None)
+    if case is None:
+        raise HTTPException(status_code=404, detail=f"Unknown review case {case_id}")
+    approvals = {}
+    if body.outcome == "CLEAR":
+        from scorecard_ml import limit_for
+        f = compute_features(case["merchant_id"])
+        exposure = limit_for(get_scorecard().evaluate(f, analyze_fraud(case["merchant_id"]))["score"], f["monthly_gmv"], False)
+        if exposure > FOUR_EYES_CLEAR_ABOVE_INR:
+            r = _four_eyes("FRAUD_CLEAR", f"case:{case_id}", user, body.approval_id)
+            if not r["execute"]:
+                return {**r, "exposure_inr": exposure}
+            approvals = {"requested_by": r["requested_by"], "approved_by": r["approved_by"]}
     try:
-        res = db.resolve_review(case_id, body.outcome, body.note, body.reviewer)
+        res = db.resolve_review(case_id, body.outcome, body.note, user["sub"])
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unknown review case {case_id}")
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     db.append_audit("FRAUD_REVIEW_RESOLVED", res["subject"], model_version="review-queue-v1", decision=body.outcome,
-                    reason_codes=[body.note], details={"case_id": case_id, "reviewer": body.reviewer})
+                    reason_codes=[body.note], details={"case_id": case_id, "reviewer": user["sub"], **approvals})
     return res
 
 
@@ -689,6 +791,61 @@ def risk_review_resolve(case_id: int, body: ReviewResolve, role: str = Depends(r
 def risk_audit(limit: int = 60, role: str = Depends(require_role("RISK_OFFICER"))):
     limit = max(1, min(limit, 500))
     return {"chain": db.verify_chain(), "logs": db.list_audit(limit), "consents": db.list_consents(30)}
+
+
+@app.post("/api/risk/audit/checkpoint")
+def audit_checkpoint(user: dict = Depends(require_staff)):
+    """Sign the chain head (HMAC, KMS key in production) and append it to the WORM export file."""
+    cp = db.write_checkpoint()
+    return {**cp, "export": str(db.CHECKPOINT_PATH.name)}
+
+
+@app.get("/api/risk/audit/verify")
+def audit_verify(user: dict = Depends(require_staff)):
+    return db.verify_against_checkpoint()
+
+
+@app.post("/api/risk/retention/purge")
+def retention_purge(user: dict = Depends(require_staff)):
+    return {"purged": db.retention_purge(), "policy_days": db.RETENTION_DAYS,
+            "data_localisation": "All personal data is stored and processed in India (cloud region ap-south-1 in production)."}
+
+
+class Correction(Strict):
+    field: Literal["name", "business", "city"]
+    value: str = Field(..., min_length=2, max_length=80, pattern=r"^[\w .,&'()-]+$")
+
+
+@app.get("/api/me/data")
+def me_data(user: dict = Depends(require_user)):
+    """DPDP right of access: everything we hold about the caller (the data principal)."""
+    sid = user.get("merchant_id")
+    if not sid:
+        raise HTTPException(status_code=400, detail="Staff accounts have no personal data record here")
+    p = PERSONAS[sid]
+    return {"subject_id": sid, "profile": {**masked_profile(p), **db.corrections(sid)}, "erased": db.is_erased(sid),
+            **db.export_subject(sid, mask_upi(p["upi"]))}
+
+
+@app.post("/api/me/correct")
+def me_correct(body: Correction, user: dict = Depends(require_user)):
+    sid = user.get("merchant_id")
+    if not sid:
+        raise HTTPException(status_code=400, detail="Staff accounts cannot correct a principal's data")
+    return {"subject_id": sid, "corrections": db.add_correction(sid, body.field, body.value)}
+
+
+@app.post("/api/me/erase")
+def me_erase(user: dict = Depends(require_user)):
+    """DPDP right to erasure. Underwriting consent is revoked first; audit rows stay pseudonymised (legal hold)."""
+    sid = user.get("merchant_id")
+    if not sid:
+        raise HTTPException(status_code=400, detail="Staff accounts have no personal data record here")
+    if db.active_sanction(sid):
+        raise HTTPException(status_code=409, detail="An active loan must be closed before erasure (RBI record-keeping)")
+    db.record_consent(sid, "revoke", actor=user["sub"])
+    return {"subject_id": sid, "erased": db.erase_subject(sid),
+            "retained": "Hash-chained audit rows (masked handles only) under a legal-retention hold"}
 
 
 @app.exception_handler(KeyError)

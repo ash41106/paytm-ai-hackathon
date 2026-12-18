@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -128,6 +129,28 @@ def init_db() -> None:
             crunch_happened INTEGER,
             updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS approvals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL,
+            requested_by TEXT NOT NULL,
+            approved_by TEXT,
+            status TEXT NOT NULL CHECK (status IN ('PENDING','APPROVED')),
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS profile_corrections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id TEXT NOT NULL,
+            field TEXT NOT NULL,
+            value TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS erasures (
+            subject_id TEXT PRIMARY KEY,
+            erased_at TEXT NOT NULL,
+            note TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -158,7 +181,8 @@ def _sha(s: str) -> str:
 
 
 # ---------------- Consent ----------------
-def record_consent(subject_id: str, action: str) -> dict[str, Any]:
+def record_consent(subject_id: str, action: str, notice_version: str = "v1.0", language: str = "en",
+                   channel: str = "app", actor: str | None = None) -> dict[str, Any]:
     status = "GRANTED" if action == "grant" else "REVOKED"
     now = _now()
     expires = (now + timedelta(days=CONSENT_TTL_DAYS)).isoformat() if status == "GRANTED" else None
@@ -167,6 +191,9 @@ def record_consent(subject_id: str, action: str) -> dict[str, Any]:
         "status": status, "timestamp": now.isoformat(), "expires_at": expires,
         "data_scope": ["soundbox_settlements_90d", "upi_inflows_90d", "upi_outflows_90d"],
         "nonce": uuid.uuid4().hex,
+        # DPDP Rules 2025 consent artefact: which notice was shown, in which language, through which channel, by whom
+        "notice_version": notice_version, "notice_language": language, "channel": channel, "actor": actor or subject_id,
+        "consent_manager": "pulsecredit-cm-stub (a registered Consent Manager in production)",
     }
     payload_s = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     h = _sha(payload_s)
@@ -174,7 +201,8 @@ def record_consent(subject_id: str, action: str) -> dict[str, Any]:
         c.execute("INSERT INTO consent_ledger(subject_id,purpose_code,purpose_text,status,payload,consent_hash,created_at,expires_at)"
                   " VALUES (?,?,?,?,?,?,?,?)",
                   (subject_id, PURPOSE_CODE, PURPOSE_TEXT, status, payload_s, h, now.isoformat(), expires))
-    append_audit(f"CONSENT_{status}", subject_id, consent_hash=h, details={"purpose_code": PURPOSE_CODE})
+    append_audit(f"CONSENT_{status}", subject_id, consent_hash=h,
+                 details={"purpose_code": PURPOSE_CODE, "notice_version": notice_version, "language": language, "channel": channel})
     return consent_status(subject_id)
 
 
@@ -521,3 +549,137 @@ def last_bridge(merchant_id: str) -> str | None:
         if json.loads(r["payload"]).get("product") == "bridge":
             return r["created_at"]
     return None
+
+
+# ---------------- maker-checker (4 eyes) ----------------
+def four_eyes(action: str, target: str, user_sub: str, approval_id: int | None, payload: dict | None = None) -> dict[str, Any]:
+    """First call opens a PENDING approval; a DIFFERENT staff member completes it with the approval_id.
+    Returns {"execute": bool, ...}."""
+    with _lock, _conn() as c:
+        if approval_id is None:
+            cur = c.execute("INSERT INTO approvals (action, target, requested_by, status, payload, created_at) "
+                            "VALUES (?,?,?,?,?,?)", (action, target, user_sub, "PENDING", json.dumps(payload or {}), _now().isoformat()))
+            return {"execute": False, "status": "PENDING_SECOND_APPROVAL", "approval_id": cur.lastrowid,
+                    "requested_by": user_sub, "message": "A second, different RISK_OFFICER must approve this action."}
+        r = c.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        if r is None or r["action"] != action or r["target"] != target:
+            raise KeyError(f"approval {approval_id}")
+        if r["status"] != "PENDING":
+            raise ValueError("approval already used")
+        if r["requested_by"] == user_sub:
+            raise PermissionError("4-eyes: the approver must be a different person from the requester")
+        c.execute("UPDATE approvals SET status = 'APPROVED', approved_by = ? WHERE id = ?", (user_sub, approval_id))
+    return {"execute": True, "approval_id": approval_id, "requested_by": r["requested_by"], "approved_by": user_sub,
+            "payload": json.loads(r["payload"])}
+
+
+# ---------------- DPDP data-principal rights ----------------
+CORRECTABLE_FIELDS = ("name", "business", "city")
+RETENTION_DAYS = {"nudges": 180, "consent_revoked": 365 * 3, "nudge_consent": 365}
+
+
+def add_correction(subject_id: str, field: str, value: str) -> dict[str, Any]:
+    with _lock, _conn() as c:
+        c.execute("INSERT INTO profile_corrections (subject_id, field, value, created_at) VALUES (?,?,?,?)",
+                  (subject_id, field, value, _now().isoformat()))
+    append_audit("DPDP_CORRECTION", subject_id, details={"field": field})
+    return corrections(subject_id)
+
+
+def corrections(subject_id: str) -> dict[str, str]:
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT field, value FROM profile_corrections WHERE subject_id = ? ORDER BY id", (subject_id,)).fetchall()
+    return {r["field"]: r["value"] for r in rows}
+
+
+def is_erased(subject_id: str) -> bool:
+    with _lock, _conn() as c:
+        return c.execute("SELECT 1 FROM erasures WHERE subject_id = ?", (subject_id,)).fetchone() is not None
+
+
+def export_subject(subject_id: str, masked_subject: str) -> dict[str, Any]:
+    with _lock, _conn() as c:
+        q = lambda sql, *a: [dict(r) for r in c.execute(sql, a).fetchall()]  # noqa: E731
+        return {
+            "consents": q("SELECT purpose_code, status, created_at, expires_at, payload FROM consent_ledger WHERE subject_id = ?", subject_id),
+            "nudge_consents": q("SELECT purpose_code, status, created_at FROM nudge_consent WHERE subject_id = ?", subject_id),
+            "loans": q("SELECT loan_id, principal_inr, status, created_at FROM consumer_loans WHERE user_id = ?", subject_id),
+            "sanctions": q("SELECT sanction_id, lender_id, kfs_id, status, created_at FROM merchant_sanctions WHERE merchant_id = ?", subject_id),
+            "nudges": q("SELECT id, send_on, channels, amount_inr FROM nudges WHERE merchant_id = ?", subject_id),
+            "corrections": q("SELECT field, value, created_at FROM profile_corrections WHERE subject_id = ?", subject_id),
+            "audit_events": q("SELECT event_type, decision, created_at FROM audit_logs WHERE subject IN (?, ?)", subject_id, masked_subject),
+        }
+
+
+def erase_subject(subject_id: str) -> dict[str, int]:
+    """Erase personal data we hold for the principal. Hash-chained audit rows are KEPT (pseudonymised: masked
+    handles only) under a legal-retention hold (RBI record-keeping); the consent ledger keeps hashes only."""
+    with _lock, _conn() as c:
+        n = {
+            "nudges": c.execute("DELETE FROM nudges WHERE merchant_id = ?", (subject_id,)).rowcount,
+            "nudge_consent": c.execute("DELETE FROM nudge_consent WHERE subject_id = ?", (subject_id,)).rowcount,
+            "corrections": c.execute("DELETE FROM profile_corrections WHERE subject_id = ?", (subject_id,)).rowcount,
+            "collections": c.execute("DELETE FROM flex_collections WHERE merchant_id = ?", (subject_id,)).rowcount,
+            "consent_payloads_redacted": c.execute("UPDATE consent_ledger SET payload = '{\"redacted\":true}' WHERE subject_id = ?",
+                                                   (subject_id,)).rowcount,
+        }
+        c.execute("INSERT OR REPLACE INTO erasures (subject_id, erased_at, note) VALUES (?,?,?)",
+                  (subject_id, _now().isoformat(), "Audit rows retained pseudonymised under legal hold"))
+    append_audit("DPDP_ERASURE", subject_id, decision="ERASED", details=n)
+    return n
+
+
+def retention_purge(now: datetime | None = None) -> dict[str, int]:
+    now = now or _now()
+    cut = lambda d: (now - timedelta(days=d)).isoformat()  # noqa: E731
+    with _lock, _conn() as c:
+        n = {
+            "nudges": c.execute("DELETE FROM nudges WHERE created_at < ?", (cut(RETENTION_DAYS["nudges"]),)).rowcount,
+            "nudge_consent": c.execute("DELETE FROM nudge_consent WHERE created_at < ?", (cut(RETENTION_DAYS["nudge_consent"]),)).rowcount,
+            "consent_payloads_redacted": c.execute(
+                "UPDATE consent_ledger SET payload = '{\"redacted\":true}' WHERE status = 'REVOKED' AND created_at < ?",
+                (cut(RETENTION_DAYS["consent_revoked"]),)).rowcount,
+        }
+    append_audit("RETENTION_PURGE", "system", details=n)
+    return n
+
+
+# ---------------- audit checkpoints (WORM export stub) ----------------
+CHECKPOINT_PATH = Path(os.environ.get("PULSE_CHECKPOINT_PATH") or DB_PATH.with_suffix(".checkpoints.jsonl"))
+
+
+def _audit_key() -> bytes:
+    k = os.environ.get("PULSE_AUDIT_KEY")
+    if k:
+        return k.encode()
+    if os.environ.get("PULSE_ENV", "demo").lower() == "production":
+        raise RuntimeError("PULSE_AUDIT_KEY must be set (KMS) in production")
+    return b"pulsecredit-demo-audit-key"
+
+
+def write_checkpoint() -> dict[str, Any]:
+    """Sign the current chain head (rows, head hash) with HMAC and append it to an append-only file
+    (stands in for S3 Object Lock / WORM storage)."""
+    v = verify_chain()
+    body = {"rows": v["rows"], "head_hash": v.get("head_hash", GENESIS), "at": _now().isoformat()}
+    body["hmac"] = hmac.new(_audit_key(), json.dumps({k: body[k] for k in ("rows", "head_hash", "at")}, sort_keys=True).encode(),
+                            hashlib.sha256).hexdigest()
+    with open(CHECKPOINT_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(body) + "\n")
+    return body
+
+
+def verify_against_checkpoint() -> dict[str, Any]:
+    """The chain must verify AND the row at the last checkpoint's height must still carry the signed head hash.
+    A full rewrite (recomputing every hash) passes verify_chain but fails here."""
+    v = verify_chain()
+    if not CHECKPOINT_PATH.exists():
+        return {**v, "checkpoint": None, "anchored": False}
+    lines = [l for l in CHECKPOINT_PATH.read_text(encoding="utf-8").splitlines() if l.strip()]
+    cp = json.loads(lines[-1])
+    sig_ok = hmac.compare_digest(cp["hmac"], hmac.new(_audit_key(), json.dumps({k: cp[k] for k in ("rows", "head_hash", "at")},
+                                                                               sort_keys=True).encode(), hashlib.sha256).hexdigest())
+    with _conn() as c:
+        r = c.execute("SELECT row_hash FROM audit_logs ORDER BY id ASC LIMIT 1 OFFSET ?", (max(cp["rows"] - 1, 0),)).fetchone()
+    head_ok = (cp["rows"] == 0) or (r is not None and r["row_hash"] == cp["head_hash"])
+    return {**v, "checkpoint": cp, "checkpoint_signature_valid": sig_ok, "anchored": bool(v["valid"] and sig_ok and head_ok)}

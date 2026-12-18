@@ -10,9 +10,9 @@ export interface Persona {
   business: string | null
   city: string
   category: string
-  upi: string
-  mobile: string
-  pan_masked: string
+  /** pseudonymous token; raw UPI / mobile / PAN are never in the persona directory (F7) */
+  subject_token: string
+  upi_masked?: string
   soundbox_id: string | null
   tagline: string
   wallet_balance?: number
@@ -285,7 +285,8 @@ export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'REJECTED_FRAUD' 
 
 export interface Analysis {
   decision_id: string
-  merchant: Persona & { pan: string }
+  /** the owner sees its own profile; staff see masked identifiers */
+  merchant: Persona & { pan: string; upi: string; mobile: string }
   consent: { hash: string; purpose_code: string; expires_at: string }
   features: Features
   fraud: FraudSummary

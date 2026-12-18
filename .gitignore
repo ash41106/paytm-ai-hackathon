@@ -10,3 +10,4 @@ backend/test_*.db
 .env.*
 __pycache__/
 .pytest_cache/
+backend/*.checkpoints.jsonl

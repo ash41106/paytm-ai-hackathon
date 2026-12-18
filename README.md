@@ -32,7 +32,7 @@ flowchart LR
   subgraph FE["React + Vite + TS (5173)"]
     T1[Merchant App] --- T2[Risk & NBFC Console] --- T3[Checkout Credit] --- T4[Paytm Profit]
   end
-  FE -- "/api proxy · X-Role header" --> MW
+  FE -- "/api proxy · Bearer JWT (demo login)" --> MW
   subgraph BE["FastAPI (8000)"]
     MW["Middleware: rate limit 100/min · security headers · CORS"] --> R[Routes + Pydantic v2 strict]
     R --> CG{DPDP consent gate}
@@ -69,7 +69,9 @@ flowchart LR
 |---|---|
 | DPDP purpose-bound consent, SHA-256 hashed payload, expiry, revocation; underwriting returns 403 without it | `database.py`, `security.require_consent` |
 | PII masking (UPI `ra***na@paytm`, PAN `AB***21F`, mobile `+91 98***43210`) and HMAC tokenisation of graph nodes | `security.py` |
-| RBAC on the `X-Role` header; `/api/risk/*` returns 403 for MERCHANT | `security.require_role` |
+| Auth: short-lived HS256 JWT (`sub`, `role`, `merchant_id`) from `/api/auth/login` (demo persona login; disabled in production); X-Role is ignored; `/api/risk/*` needs RISK_OFFICER; object-level ownership on every merchant endpoint (no IDOR); maker-checker for resets and large fraud clears | `security.current_user`, `check_owner`, `db.four_eyes` |
+| DPDP: consent only by the principal (notice version, language, channel recorded); access / correction / erasure (`/api/me/*`); retention purge; PII-minimal persona directory | `main.py`, `database.py` |
+| Audit anchoring: HMAC-signed chain-head checkpoints appended to a WORM-stub file; verify detects a full chain rewrite | `db.write_checkpoint`, `verify_against_checkpoint` |
 | Strict Pydantic v2 (`extra="forbid"`, ranges); negative or out-of-range values return 422 | `main.py` |
 | Sliding-window rate limit of 100 req/min per IP, plus nosniff / DENY / CSP headers | `security.py` middleware |
 | Tamper-evident audit trail: hash chain + SQLite triggers that block UPDATE and DELETE | `database.py` (`/api/health` verifies the chain) |

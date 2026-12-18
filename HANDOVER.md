@@ -27,7 +27,7 @@
 1. **No static mocks.** The backend computes every number. The frontend contains only the checkout bill presets and the economics slider defaults.
 2. **Deterministic data**: fixed seeds (`101/202/303/404`). Changing a generator changes the demo numbers, so re-check the targets in section 4.
 3. **Paytm is only an LSP.** NBFC partners lend. The lender terms are simulated and labelled as such.
-4. **Security is enforced in code** (consent, RBAC, masking, validation, rate limit, hash-chained audit).
+4. **Security is enforced in code** (JWT auth with object-level ownership, principal-only consent, maker-checker, masking, validation, rate limit per subject+IP, hash-chained audit with signed checkpoints, DPDP rights).
 5. If the xgboost wheel fails, sklearn GBC with occlusion attribution takes over automatically (`scorecard_ml.HAVE_XGB`).
 
 ---
@@ -55,7 +55,7 @@
 | File | What it does |
 |---|---|
 | `App.tsx` | Top bar (persona switcher, DPDP consent pill with revoke/grant, role toggle), tabs, consent gate, stale-response guard (`reqId`) |
-| `api/client.ts`, `api/types.ts` | Typed client; sends `X-Role`; `ApiError` keeps the HTTP status |
+| `api/client.ts`, `api/types.ts` | Typed client; demo login per actor (merchant persona, consumer, or `risk.officer.1/2`) with cached 30-min JWTs sent as `Authorization: Bearer`; `ApiError` keeps the HTTP status |
 | `components/MerchantView.tsx` | KPIs, score gauge, approval/rejection card, Flex-EDI slider (live API), lender cards, counterfactuals, crunch alert |
 | `components/KfsModal.tsx` | RBI KFS viewer, print (print CSS), JSON download, mandatory cooling-off checkbox, then accept |
 | `components/RiskUnderwriterView.tsx` | Score attribution bar chart, fraud graph, cash-flow + forecast chart, Fixed vs Flex chart, audit/consent tables. Panels stay locked for MERCHANT, with a "probe 403" button |
@@ -81,7 +81,10 @@
 | GET | `/api/checkout/preapproved?user_id=` | consent required. Pre-approved line, free headroom, open loans, balance, latency (the UI calls it automatically) |
 | POST | `/api/checkout/evaluate` | `consumer_arjun` only; consent required. `{merchant_category, checkout_amount, n_instalments 3–6}` → APPROVED / DECLINED (+reasons, counter_offer) / NOT_NEEDED |
 | POST | `/api/checkout/accept` | consent required; `kfs_acknowledged=true` else 422; re-decides atomically against open loans (409 with reasons/counter-offer if no longer eligible); creates the loan, audit `CHECKOUT_CREDIT_SANCTIONED` with consent hash; optional `idempotency_key` |
-| POST | `/api/checkout/reset` | demo reset of the user's checkout loans. **RISK_OFFICER** only, or any role when the server runs with `PULSE_DEMO_MODE=1` and the user has active consent; otherwise 403. Audited as `CHECKOUT_DEMO_RESET` with the role (the UI button sends `X-Role: RISK_OFFICER`) |
+| POST | `/api/checkout/reset` | demo reset of the user's checkout loans. Maker-checker: officer 1 gets `PENDING_SECOND_APPROVAL` + `approval_id`, a different officer completes it (the UI does both demo logins in one click); or the consumer itself with `PULSE_DEMO_MODE=1` and consent. Audited with requester and approver |
+| POST / GET | `/api/auth/login`, `/api/auth/me` | demo login (username = persona id or `risk.officer.1`/`.2`, PIN `1234`) → HS256 JWT, 30 min; disabled when `PULSE_ENV=production`; secret `PULSE_JWT_SECRET` (required in production) |
+| GET / POST | `/api/me/data`, `/api/me/correct`, `/api/me/erase` | DPDP access / correction (name, business, city) / erasure (audit kept pseudonymised; refused with an active loan) for the caller's own data |
+| POST / GET | `/api/risk/audit/checkpoint`, `/api/risk/audit/verify`, `/api/risk/retention/purge` | RISK_OFFICER: HMAC-signed chain-head checkpoint to `<db>.checkpoints.jsonl` (WORM stub, key `PULSE_AUDIT_KEY`), verification against it, retention purge |
 | POST | `/api/economics/simulate` | strict ranges |
 | GET / POST | `/api/consent/nudge/{id}`, `/api/consent/nudge` | separate marketing-nudge consent (CREDIT_OFFER_NUDGE), audited |
 | GET | `/api/forecast/{id}/backtest` | RISK_OFFICER; WAPE, band quantiles, coverage |
@@ -157,6 +160,11 @@ Still roadmap (not integrated):
 - A push/voice delivery service (the plan is computed and stored, not sent); a Soundbox TTS integration; opt-out handling in the channel.
 - Model monitoring: WAPE drift per merchant segment. Priya's WAPE of 109% shows that single-merchant seasonal series need wider bands or a hierarchical model.
 
+### Security (F7): still roadmap
+- Replace the demo login with the Paytm app session / OIDC (staff via SSO + MFA). Keys (`PULSE_JWT_SECRET`, `PULSE_AUDIT_KEY`, `PULSE_TOKEN_SALT`) come from a KMS with rotation; token revocation list.
+- Checkpoints go to real WORM storage (S3 Object Lock) on a schedule; the rate limiter moves to Redis behind an API gateway/WAF.
+- A registered DPDP Consent Manager integration; a scheduled retention job; data localisation (India region) is documented, not enforced by infra here.
+
 ---
 
 ## 7. Log
@@ -176,3 +184,4 @@ Still roadmap (not integrated):
 | 2026-12-18 | Claude (F6 dev) | F6 round 2: expected-gap default + slow-sales upper option, cap-compliant minimum ticket, bridge (free early repay), opening-cash disclosure + balance override endpoint, `scheduled_at` ISO, nudge outcomes (take-up, precision) | see `qa/f6-forecast/dev_log.md` |
 | 2026-12-18 | Claude (F6 dev) | F6 round 3: proactive offer = no-fee Bridge (expected gap, slow-sales upper option, crunch-window tenure, all-in = rate), no principal inflation, withheld with NO_COMPLIANT_PRICING when no lender fits; Bridge KFS + accept | see `qa/f6-forecast/dev_log.md` |
 | 2026-12-19 | Claude (F6 dev) | F6 round 4: gap/offer monotone in opening cash (property test), honest repayment headline (repaid in window, rolls into Flex, total days), bridge ≤ 1 per 90 days + fee-waived note, `PULSE_DEMO_DATE` pin | see `qa/f6-forecast/dev_log.md` |
+| 2026-12-19 | Claude (F7 dev) | F7 round 1: JWT demo login (X-Role ignored), ownership checks, principal-only consent with notice artefact, PII-minimal personas, token reviewer + maker-checker, DPDP access/correction/erasure + retention purge, HMAC audit checkpoints, rate limit per subject+IP, HSTS; UI login per actor; `test_security.py` | see `qa/f7-security/dev_log.md` |

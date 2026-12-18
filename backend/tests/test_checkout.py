@@ -15,12 +15,21 @@ RO = {"X-Role": "RISK_OFFICER"}
 BILLS = [("Electricity Bill", 12000), ("Flight Booking", 15500), ("Hospital", 20000)]
 
 
+def ro_reset(client, user=U):
+    """Maker-checker reset (F7): officer 1 requests, a different officer 2 approves."""
+    from conftest import token_for
+    r1 = client.post("/api/checkout/reset", json={"user_id": user}, headers={"Authorization": f"Bearer {token_for('risk.officer.1')}"})
+    assert r1.status_code == 200 and r1.json()["status"] == "PENDING_SECOND_APPROVAL"
+    return client.post("/api/checkout/reset", json={"user_id": user, "approval_id": r1.json()["approval_id"]},
+                       headers={"Authorization": f"Bearer {token_for('risk.officer.2')}"})
+
+
 @pytest.fixture()
 def arjun(client):
     assert client.post("/api/consent/toggle", json={"subject_id": U, "action": "grant"}).status_code == 200
-    assert client.post("/api/checkout/reset", json={"user_id": U}, headers=RO).status_code == 200
+    assert ro_reset(client).status_code == 200
     yield client
-    client.post("/api/checkout/reset", json={"user_id": U}, headers=RO)
+    ro_reset(client)
 
 
 def _body(cat="Electricity Bill", amt=12000, **kw):
@@ -160,7 +169,7 @@ def test_concurrent_accepts_never_exceed_limits(arjun):
 
 def test_reset_restores_demo_state(arjun):
     arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True))
-    assert arjun.post("/api/checkout/reset", json={"user_id": U}, headers=RO).json()["loans_removed"] == 1
+    assert ro_reset(arjun).json()["loans_removed"] == 1
     assert db.open_consumer_loans(U) == []
 
 
@@ -258,7 +267,7 @@ def test_reset_demo_mode_needs_consent(client, monkeypatch):
 
 def test_reset_risk_officer_allowed_and_audited(client, monkeypatch):
     monkeypatch.delenv("PULSE_DEMO_MODE", raising=False)
-    r = client.post("/api/checkout/reset", json={"user_id": U}, headers={"X-Role": "RISK_OFFICER"})
+    r = ro_reset(client)
     assert r.status_code == 200
     row = next(l for l in db.list_audit(10) if l["event_type"] == "CHECKOUT_DEMO_RESET")
-    assert row["details"]["by_role"] == "RISK_OFFICER"
+    assert row["details"]["requested_by"] == "risk.officer.1" and row["details"]["approved_by"] == "risk.officer.2"

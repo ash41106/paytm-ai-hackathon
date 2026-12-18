@@ -262,7 +262,7 @@ def test_real_refer_queues_fg_reason_codes_and_resolves(consented, monkeypatch):
     assert case["reason_codes"] and all(r.startswith("FG0") for r in case["reason_codes"])
     assert case["due_at"] > case["created_at"] and case["sla_breached"] is False
     url = f"/api/risk/review-queue/{case['id']}/resolve"
-    body = {"outcome": "CLEAR", "note": "Invoices verified: genuine distributor", "reviewer": "analyst.1"}
+    body = {"outcome": "CLEAR", "note": "Invoices verified: genuine distributor"}  # reviewer = token subject (F7)
     assert consented.post(url, json=body).status_code == 403                      # MERCHANT
     assert consented.post(url, json={**body, "note": "short"}, headers=RISK).status_code == 422
     assert consented.post("/api/risk/review-queue/999999/resolve", json=body, headers=RISK).status_code == 404

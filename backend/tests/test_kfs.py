@@ -107,7 +107,14 @@ def test_accept_binding_idempotency_and_sanction_letter(consented, client):
     acc = [l for l in logs if l["event_type"] == "KFS_ACCEPTED"]
     assert acc and acc[0]["details"]["kfs_sha256"] == k["kfs_sha256"]
     assert consented.post("/api/kfs/reset", json={"merchant_id": m}).status_code == 403
-    assert consented.post("/api/kfs/reset", json={"merchant_id": m}, headers=RISK).json()["cancelled"] == 1
+    from conftest import token_for
+    r1 = consented.post("/api/kfs/reset", json={"merchant_id": m}, headers=RISK).json()
+    assert r1["status"] == "PENDING_SECOND_APPROVAL"
+    same = consented.post("/api/kfs/reset", json={"merchant_id": m, "approval_id": r1["approval_id"]}, headers=RISK)
+    assert same.status_code == 403  # the requester cannot approve its own request
+    r2 = consented.post("/api/kfs/reset", json={"merchant_id": m, "approval_id": r1["approval_id"]},
+                        headers={"Authorization": f"Bearer {token_for('risk.officer.2')}"}).json()
+    assert r2["cancelled"] == 1 and r2["approved_by"] == "risk.officer.2"
 
 
 # ---------------- round 2 ----------------
