@@ -115,7 +115,10 @@ export interface Offer {
   apr_pct: number
   processing_fee_pct: number
   processing_fee_inr: number
-  fee_reduced_for_apr_cap: boolean
+  list_apr_pct: number
+  rate_reduced_for_apr_cap: boolean
+  /** highest Flex % that keeps the all-in APR within 36% with this lender (the slider is limited to it) */
+  max_flex_pct: number | null
   total_interest_inr: number
   all_in_apr_pct: number | null
   total_cost_inr: number | null
@@ -266,6 +269,8 @@ export interface Analysis {
   offers: Offer[]
   forecast: Forecast
   flex_edi: FlexSim
+  priced_lender_id: LenderId | null
+  active_sanction: KfsAcceptResult | null
   latency_ms: number
 }
 
@@ -282,6 +287,7 @@ export interface Kfs {
     nominal_interest_rate_pct: number
     annual_percentage_rate_pct: number
     apr_cap_note: string
+    rate_note: string | null
     tenure_days: number
     expected_tenure_days: number
     max_tenure_days: number

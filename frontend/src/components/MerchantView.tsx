@@ -18,24 +18,36 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
   const [flexPct, setFlexPct] = useState(a.flex_edi.inputs.flex_pct)
   const [sim, setSim] = useState<FlexSim>(a.flex_edi)
   const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
+  const eligibleOffers = a.offers.filter((o) => o.eligible)
+  const [lenderId, setLenderId] = useState<LenderId | null>(a.priced_lender_id)
+  const lender = eligibleOffers.find((o) => o.lender_id === lenderId) ?? eligibleOffers[0]
+  const maxPct = lender?.max_flex_pct ?? 15
   const [simErr, setSimErr] = useState<string | null>(null)
   const timer = useRef<number | undefined>(undefined)
   const seq = useRef(0)
 
-  useEffect(() => { setSim(a.flex_edi); setFlexPct(a.flex_edi.inputs.flex_pct); setSimErr(null) }, [a])
+  useEffect(() => { setSim(a.flex_edi); setFlexPct(a.flex_edi.inputs.flex_pct); setSimErr(null); setLenderId(a.priced_lender_id) }, [a])
 
-  const onSlide = (v: number) => {
-    setFlexPct(v)
+  const resim = (v: number, o = lender) => {
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => {
       const id = ++seq.current
-      api.flexSim(merchantId, v)
+      api.flexSim(merchantId, v, o?.principal, o?.apr_pct)
         .then((r) => { if (id === seq.current) { setSim(r); setSimErr(null) } })
         .catch((e) => { if (id === seq.current) setSimErr(e instanceof ApiError ? e.message : String(e)) })
     }, 180)
   }
+  const onSlide = (v: number) => { setFlexPct(v); resim(v) }
+  const pickLender = (id: LenderId) => {
+    const o = eligibleOffers.find((x) => x.lender_id === id)
+    if (!o) return
+    setLenderId(id)
+    const v = Math.min(flexPct, o.max_flex_pct ?? 15)
+    setFlexPct(v)
+    resim(v, o)
+  }
   const vs = sim.vs_fixed
-  const pricedLender = a.offers.find((o) => o.eligible && o.apr_pct === sim.inputs.apr_pct && o.principal === sim.inputs.principal)?.lender_name
+  const pricedLender = lender && lender.apr_pct === sim.inputs.apr_pct ? lender.lender_name : undefined
 
   return (
     <div className="space-y-5">
@@ -66,17 +78,26 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
 
       <div className="grid gap-5 lg:grid-cols-5">
         <div className="space-y-5 lg:col-span-3">
-          {rejected ? <RejectionCard a={a} /> : <ApprovalCard a={a} sim={sim} />}
+          {rejected ? <RejectionCard a={a} /> : <ApprovalCard a={a} sim={sim} lender={lender} />}
 
           {!rejected && (
             <Card title="Flex-EDI: pay as you earn" icon={<Gauge className="h-4 w-4 text-cyan" />}
               right={<Badge tone="cyan">Live from /api/flex-edi/simulate</Badge>}>
+              <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-slate-500">Priced with lender:</span>
+                {eligibleOffers.map((o) => (
+                  <button key={o.lender_id} data-testid={`pick-${o.lender_id}`} onClick={() => pickLender(o.lender_id)}
+                    className={`rounded-full px-2.5 py-1 font-semibold ${o.lender_id === lender?.lender_id ? 'bg-navy text-white' : 'bg-canvas text-slate-600'}`}>
+                    {o.lender_name.split(' ')[0]} · {o.apr_pct}% · all-in {o.all_in_apr_pct}%
+                  </button>
+                ))}
+              </div>
               <div className="flex items-center gap-4">
                 <span className="text-xs text-slate-500">5%</span>
-                <input type="range" min={5} max={15} step={0.5} value={flexPct}
+                <input type="range" min={5} max={maxPct} step={0.5} value={flexPct}
                   onChange={(e) => onSlide(Number(e.target.value))}
                   className="h-2 flex-1 cursor-pointer accent-[#00BAF2]" aria-label="Flex-EDI revenue share percent" />
-                <span className="text-xs text-slate-500">15%</span>
+                <span className="text-xs text-slate-500" title="Highest % that keeps the all-in APR within 36% with this lender">{maxPct}%{maxPct < 15 ? ' (APR cap)' : ''}</span>
                 <span className="num w-16 rounded-lg bg-navy px-2 py-1 text-center text-sm font-bold text-white">{flexPct}%</span>
               </div>
               {simErr && (
@@ -112,7 +133,13 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
           <Card title="Neutral multi-lender comparison" icon={<Building2 className="h-4 w-4 text-cyan" />}
             right={<span className="text-[11px] text-slate-400">RBI DLD 2025 · sorted by all-in APR · badges computed · no paid ranking</span>}>
             <div className="grid gap-3 md:grid-cols-3">
-              {a.offers.map((o) => <OfferCard key={o.lender_id} o={o} onView={() => setKfsLender(o.lender_id)} />)}
+              {a.active_sanction ? (
+                <div data-testid="active-loan" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 md:col-span-3">
+                  <div className="font-semibold">Active loan · {a.active_sanction.sanction_id} with {a.active_sanction.lender_name}</div>
+                  <div className="mt-1">KFS {a.active_sanction.kfs_id} · cooling-off until the end of {a.active_sanction.cooling_off_ends} · first deduction {a.active_sanction.first_deduction_on}</div>
+                  <div className="mt-1 text-xs">New offers are hidden while this loan is active (one active sanction per merchant).</div>
+                </div>
+              ) : a.offers.map((o) => <OfferCard key={o.lender_id} o={o} onView={() => { pickLender(o.lender_id); setKfsLender(o.lender_id) }} />)}
             </div>
           </Card>
         </div>
@@ -177,7 +204,8 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
       </div>
 
       {kfsLender && (
-        <KfsModal merchantId={merchantId} lenderId={kfsLender} flexPct={flexPct}
+        <KfsModal merchantId={merchantId} lenderId={kfsLender}
+          flexPct={Math.min(flexPct, eligibleOffers.find((o) => o.lender_id === kfsLender)?.max_flex_pct ?? 15)}
           onClose={() => setKfsLender(null)} onAccepted={onAccepted} />
       )}
     </div>
@@ -194,11 +222,9 @@ function Mini({ label, value, hint, good, warn }: { label: string; value: string
   )
 }
 
-function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
+function ApprovalCard({ a, sim, lender }: { a: Analysis; sim: FlexSim; lender?: Offer }) {
   const seasonal = a.decision === 'APPROVED_FLEX_EDI'
   const eligible = a.offers.filter((o) => o.eligible)
-  const minApr = eligible.length ? Math.min(...eligible.map((o) => o.apr_pct)) : a.base_apr_pct
-  const cheapest = eligible.find((o) => o.apr_pct === minApr)
   const maxLimit = eligible.length ? Math.max(...eligible.map((o) => o.principal)) : a.approved_limit
   return (
     <div className="card relative overflow-hidden bg-gradient-to-br from-navy to-[#0b4bb3] p-6 text-white">
@@ -208,7 +234,7 @@ function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
       </div>
       <div className="num mt-2 text-4xl font-extrabold">{inr(a.approved_limit)}</div>
       <div className="mt-1 text-sm text-white/75">
-        Working capital · from {minApr}% p.a.{cheapest ? ` (${cheapest.lender_name}, ${cheapest.tenure_days}-day expected tenure)` : ''} · no collateral · no paperwork
+        Working capital{lender ? ` · ${lender.lender_name}: ${sim.inputs.apr_pct}% p.a., all-in ${lender.all_in_apr_pct}% at the default share · ${sim.tenure.expected_days}-day expected tenure at ${sim.inputs.flex_pct}%` : ''} · no collateral · no paperwork
         {maxLimit > a.approved_limit && <> · up to {inr(maxLimit)} with a seasonal-friendly lender</>}
       </div>
       <div className="mt-4 flex flex-wrap gap-2 text-xs">
@@ -280,7 +306,8 @@ function OfferCard({ o, onView }: { o: Offer; onView: () => void }) {
             <Row k={`Interest (~${o.tenure_days}d expected)`} v={inr(o.total_interest_inr)} />
             <Row k="Disbursal" v={o.disbursal_tat} />
           </dl>
-          {o.fee_reduced_for_apr_cap && <div className="mt-1 text-[11px] text-slate-500">Fee reduced to keep the all-in APR within 36%.</div>}
+          {o.rate_reduced_for_apr_cap && <div className="mt-1 text-[11px] text-slate-500">Lender's pricing: list rate {o.list_apr_pct}% reduced to {o.apr_pct}% to keep the all-in APR within 36%.</div>}
+          {o.max_flex_pct !== null && o.max_flex_pct < 15 && <div className="mt-1 text-[11px] text-slate-500">Flex share up to {o.max_flex_pct}% with this lender (APR cap).</div>}
           {o.counter_offer && <div className="mt-1 text-[11px] text-slate-500">{o.counter_offer.text}</div>}
           <button onClick={onView} className="mt-4 rounded-lg bg-navy py-2 text-sm font-semibold text-white hover:bg-navy-2">View KFS & Accept</button>
         </>

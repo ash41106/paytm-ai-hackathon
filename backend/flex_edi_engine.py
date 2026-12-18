@@ -31,7 +31,8 @@ STRESS_NEED_SHARE = 0.85  # a day's working-capital need = 85% of the merchant's
 STRESS_HAIRCUT = 0.80     # calibration guard: the default % must also repay within the max on sales 20% lower
 MIN_HISTORY_DAYS = 60     # below this the history is "thin": a heavier 0.70 haircut is used for the guard
 THIN_HAIRCUT = 0.70
-EL_PATHS, EL_BLOCK, EL_SEED, EL_LGD = 200, 7, 7, 0.65  # bootstrap paths, block length, seed, loss given default
+EL_PATHS, EL_BLOCK, EL_SEED, EL_LGD = 200, 7, 7, 0.65
+EL_SLOW_SHARE = 0.5       # half of the bootstrap paths include a 30-day slow period at 50% of sales  # bootstrap paths, block length, seed, loss given default
 BACKTEST_DAYS = 30
 DEFAULT_FLOOR, DEFAULT_CAP = 150.0, 2000.0
 
@@ -198,7 +199,7 @@ def out_of_sample(settlements: list[float], principal: float, apr_pct: float,
 
 def expected_loss(settlements: list[float], principal: float, apr_pct: float, flex_pct: float, total: float,
                   floor: float = DEFAULT_FLOOR, cap: float = DEFAULT_CAP) -> dict[str, Any]:
-    """Seeded 7-day block bootstrap of the history: the share of paths that leave a balance on day 180, the mean
+    """Seeded 7-day block bootstrap of the history (half the paths with a 30-day slow period at 50% of sales): the share of paths that leave a balance on day 180, the mean
     residual on those paths, and EL = P(residual) x mean residual x LGD (assumed 65%, the conversion-phase loss)."""
     h = [float(c) for c in settlements] or [0.0]
     rng = random.Random(EL_SEED)
@@ -208,7 +209,11 @@ def expected_loss(settlements: list[float], principal: float, apr_pct: float, fl
         path: list[float] = []
         while len(path) < MAX_TENURE_DAYS:
             path.extend(rng.choice(blocks))
-        r = _replay_flex(path[:MAX_TENURE_DAYS], total, flex_pct, floor, cap)
+        path = path[:MAX_TENURE_DAYS]
+        if rng.random() < EL_SLOW_SHARE:  # slow-period stress: a 30-day stretch at half the sales (off-season)
+            k = rng.randrange(0, MAX_TENURE_DAYS - 30)
+            path[k:k + 30] = [c * 0.5 for c in path[k:k + 30]]
+        r = _replay_flex(path, total, flex_pct, floor, cap)
         if r["residual"] > 0:
             hits += 1
             res.append(r["residual"])
@@ -216,7 +221,7 @@ def expected_loss(settlements: list[float], principal: float, apr_pct: float, fl
     mean_res = sum(res) / len(res) if res else 0.0
     el = p_hit * mean_res * EL_LGD
     return {"paths": EL_PATHS, "block_days": EL_BLOCK, "p_residual_at_max": round(p_hit, 3),
-            "mean_residual_inr": round(mean_res, 2), "lgd_assumed": EL_LGD, "expected_loss_inr": round(el, 2),
+            "mean_residual_inr": round(mean_res, 2), "slow_period_share": EL_SLOW_SHARE, "lgd_assumed": EL_LGD, "expected_loss_inr": round(el, 2),
             "expected_loss_pct_of_principal": round(el / principal * 100, 2) if principal else 0.0}
 
 

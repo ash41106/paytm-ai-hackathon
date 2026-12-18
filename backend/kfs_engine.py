@@ -31,7 +31,8 @@ LENDERS: list[dict[str, Any]] = [
 
 DEFAULT_TENURE = 90
 POLICY_MIN_SCORE = 600          # no lender cut-off may go below the platform policy cut-off
-APR_CAP_ALL_IN = 36.0           # platform cap, applied to the ALL-IN APR (interest + fees), not just the nominal rate
+APR_CAP_ALL_IN = 36.0
+LENDER_APR_FLOOR = 10.0           # platform cap, applied to the ALL-IN APR (interest + fees), not just the nominal rate
 COOLING_OFF_DAYS = 3
 KFS_VERSION = "kfs-engine-v2.0"
 
@@ -41,26 +42,19 @@ def all_in_apr(principal: float, interest: float, fee: float, days: int) -> floa
     return round((interest + fee) / max(principal, 1) * 365 / max(days, 1) * 100, 2) if principal else 0.0
 
 
-def cap_fee(principal: float, interest: float, fee: float, days: int) -> tuple[float, bool] | None:
-    """Keep the all-in APR within the cap by reducing (waiving part of) the processing fee. Returns (fee, reduced),
-    or None when even a zero fee would breach the cap (the offer is then not eligible)."""
-    if all_in_apr(principal, interest, fee, days) <= APR_CAP_ALL_IN:
-        return fee, False
-    allowed = APR_CAP_ALL_IN / 100 * principal * days / 365 - interest
-    if allowed < 0:
-        return None
-    return math.floor(allowed * 100) / 100, True
-
-
 def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool,
                decline_title: str | None = None,
                plan_for: Optional[Callable[[float, float], dict]] = None,
-               under_review: bool = False) -> list[dict[str, Any]]:
+               under_review: bool = False,
+               plan_at: Optional[Callable[[float, float, float], dict]] = None) -> list[dict[str, Any]]:
     """Neutral menu. The LSP never offers more than the policy limit: `principal` = the underwriting limit (rounded
     DOWN to ₹5,000) for every eligible lender. A seasonal-tolerant lender's larger amount is shown only as a
     `counter_offer` that needs that lender's own approval. Lender cut-offs never go below the 600 policy cut-off.
     Badges are computed from the eligible offers (lowest all-in APR, lowest total cost, fastest disbursal); the list is
-    sorted by all-in APR with no paid ranking. An offer whose all-in APR would exceed 36% is not shown as eligible.
+    sorted by all-in APR with no paid ranking. The lender's processing fee is FIXED. If the all-in APR would exceed 36%,
+    the lender's own rate is lowered to meet the cap (disclosed as the lender's pricing, never below 10%), otherwise
+    the offer is ineligible. `max_flex_pct` is the highest Flex % that keeps the all-in APR within the cap with this
+    lender (the slider is limited to it; `plan_at(principal, apr, pct)` prices a given %).
     `plan_for(principal, apr)` is the Flex-EDI plan, so tenure and interest match the KFS exactly."""
     seasonal = volatility > 0.6
     out = []
@@ -73,19 +67,32 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
         pl = plan_for(principal, apr) if (plan_for and principal) else None
         days = pl["expected_days"] if pl else DEFAULT_TENURE
         interest = pl["interest"] if pl else round(total_repayable(principal, apr, days) - principal, 2)
-        fee_reduced = False
-        capped = cap_fee(principal, interest, fee, days) if principal else (fee, False)
-        if capped:
-            fee, fee_reduced = capped
+        list_apr = apr
         apr_all = all_in_apr(principal, interest, fee, days)
+        for _ in range(4):  # the lender prices its rate down to meet the all-in cap (fee unchanged)
+            if not (eligible and pl and apr_all > APR_CAP_ALL_IN):
+                break
+            apr = math.floor((APR_CAP_ALL_IN - fee * 36500 / (principal * days) - 0.01) * 100) / 100
+            if apr < LENDER_APR_FLOOR:
+                break
+            pl = plan_for(principal, apr)
+            days, interest = pl["expected_days"], pl["interest"]
+            apr_all = all_in_apr(principal, interest, fee, days)
+        max_flex = None
+        if eligible and plan_at and apr_all <= APR_CAP_ALL_IN:
+            for pct in [15.0 - 0.5 * i for i in range(21)]:
+                q = plan_at(principal, apr, pct)
+                if all_in_apr(principal, q["interest"], fee, q["expected_days"]) <= APR_CAP_ALL_IN:
+                    max_flex = pct
+                    break
         reason = None
         if not eligible:
             reason = ("Circular-trading risk flag" if fraud_flagged
                       else "Under manual risk review" if under_review
                       else f"Score {score} below lender cut-off {min_score}" if score < min_score
                       else (decline_title or "No limit available"))
-        elif capped is None or apr > APR_CAP_ALL_IN:
-            eligible, reason = False, f"All-in APR would exceed the {APR_CAP_ALL_IN:g}% cap"
+        elif apr_all > APR_CAP_ALL_IN or apr > APR_CAP_ALL_IN:
+            eligible, reason = False, f"All-in APR {apr_all}% would exceed the {APR_CAP_ALL_IN:g}% cap at this lender's fixed fee"
         counter = None
         if eligible and L["seasonal_tolerant"] and seasonal:
             counter = {"amount_inr": int(limit * 1.1 // 5000 * 5000),
@@ -95,7 +102,8 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
             "lender_id": L["id"], "lender_name": L["name"], "badges": [], "eligible": eligible, "min_score": min_score,
             "principal": principal if eligible else 0, "apr_pct": apr, "all_in_apr_pct": apr_all if eligible else None,
             "processing_fee_pct": L["fee_pct"], "processing_fee_inr": fee if eligible else 0.0,
-            "fee_reduced_for_apr_cap": fee_reduced and eligible,
+            "list_apr_pct": list_apr, "rate_reduced_for_apr_cap": eligible and apr < list_apr,
+            "max_flex_pct": max_flex,
             "total_interest_inr": interest if eligible else 0.0,
             "total_cost_inr": round(interest + fee, 2) if eligible else None,
             "tenure_days": days, "disbursal_tat": L["disbursal"], "disbursal_rank": L["disbursal_rank"],
@@ -103,11 +111,11 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
         })
     el = [o for o in out if o["eligible"]]
     if el:
-        min(el, key=lambda o: o["all_in_apr_pct"])["badges"].append("Lowest all-in APR")
+        min(el, key=lambda o: (o["all_in_apr_pct"], o["total_cost_inr"]))["badges"].append("Lowest all-in APR")
         min(el, key=lambda o: o["total_cost_inr"])["badges"].append("Lowest total cost")
         min(el, key=lambda o: o["disbursal_rank"])["badges"].append("Fastest disbursal")
     # neutral display: eligible first, sorted by all-in APR; no paid ranking (RBI DLD 2025)
-    return sorted(out, key=lambda o: (not o["eligible"], o["all_in_apr_pct"] or 0, o["apr_pct"]))
+    return sorted(out, key=lambda o: (not o["eligible"], o["all_in_apr_pct"] or 0, o["total_cost_inr"] or 0, o["apr_pct"]))
 
 
 def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str = "", lang: str = "en",
@@ -146,17 +154,18 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str = "", lang
             "hits_max_tenure": ten["hits_max_tenure"],
             "max_tenure_conversion": mt,
             "processing_fee_inr": fee,
-            "processing_fee_note": (f"{offer['processing_fee_pct']}% + 18% GST, deducted upfront"
-                                    + (f"; reduced to keep the all-in APR within {APR_CAP_ALL_IN:g}%"
-                                       if offer.get("fee_reduced_for_apr_cap") else "")),
+            "processing_fee_note": f"{offer['processing_fee_pct']}% + 18% GST, deducted upfront (fixed)",
+            "rate_note": (f"Lender's pricing: list rate {offer.get('list_apr_pct')}% reduced to {offer['apr_pct']}% so the "
+                          f"all-in APR stays within {APR_CAP_ALL_IN:g}%" if offer.get("rate_reduced_for_apr_cap") else None),
             "total_interest_inr": interest,
             "total_amount_payable_inr": ten["expected_total_repayable"],
             "cost_vs_fixed_edi": sim["cost_comparison"],
             "scenarios": [{**sc, "apr_all_in_pct": round((sc["interest_inr"] + fee) / max(principal, 1) * 365 / sc["days"] * 100, 2)}
                           for sc in sim["scenarios"]],
-            "scenario_note": "The cost of a Flex-EDI loan depends on your future sales. APR and total payable are shown for a "
-                             "slow case (sales 20% lower), the expected case and the worst case (nothing repaid by day "
-                             f"{max_days}, the balance then converted to a fixed EDI).",
+            "scenario_note": "The cost of a Flex-EDI loan depends on your future sales. Look at the TOTAL PAYABLE first: it "
+                             "is highest in the worst case (nothing repaid by day "
+                             f"{max_days}, the balance then converted to a fixed EDI). A longer tenure spreads the fixed "
+                             "fee over more days, so the annualised APR is lower even though you pay more in total.",
             "net_disbursed_inr": round(principal - fee, 2),
         },
         "repayment": {

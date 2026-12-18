@@ -10,3 +10,14 @@
 7. **Tests:** `backend/tests/test_kfs.py` has 13 tests covering the limit cap, the 600 floor, all-in APR cap and badges/sort, fee capping, cooling-off dates, hash determinism and language independence, Hindi labels, recovery/privacy fields, and accept (no hash → 422, wrong hash → 409, idempotent, one sanction per merchant, sanction letter, audited hash, RBAC on reset). The smoke test and the F4 test now send the hash.
 - **Demo:** Ramesh has 3 eligible lenders (Hero has the lowest all-in APR, 27.86%). Priya has Aditya Birla and SMFG (36.0% after the fee cap). Vikram has none.
 - **Gates:** pytest 173 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check of the KFS for Ramesh and Priya (badges, Hindi toggle, hash-bound accept, sanction letter): 0 console errors.
+
+## Round 2 fixes (score_round2.md, 88/100: items 1–4, including the F3 carry-overs)
+1. **Fixed fee.** The lender's processing fee no longer changes. If the all-in APR would exceed 36%, the lender lowers its own rate. This is disclosed as "Lender's pricing: list rate X% reduced to Y%" on the card and the KFS, never goes below 10%, and makes the offer ineligible if it is not enough. `max_flex_pct` is the highest Flex % that stays within the cap with that lender. The slider max is limited to it, and the KFS returns 409 above it. `cap_fee` is removed.
+   - Priya: SMFG 28.78% → 25.78%, Aditya Birla 27.28% → 27.01%, both all-in 35.98%, max Flex 8.5%.
+   - Ramesh: no rate changes (all-in 27.86 / 32.2 / 34.76%); max Flex 15 / 15 / 13.5%.
+2. **Active loan.** analyze returns `active_sanction`, and MerchantView shows an "Active loan" card (sanction id, lender, KFS id, cooling-off and first-deduction dates) instead of the offers.
+3. **Scenarios.** The KFS scenario table shows the total payable first. The note explains that a longer tenure spreads the fixed fee over more days, so the APR is lower even though the total is higher.
+   - F3 carry-over, expected loss: half of the bootstrap paths now include a 30-day slow period at 50% of sales. Expected loss is still 0 for Ramesh and Priya at the default % (tenure about 92–96 days, far from 180).
+4. **One lender everywhere.** analyze prices `flex_edi` with the eligible offer that has the lowest all-in APR (`priced_lender_id`). The slider has a lender picker (principal and APR are sent to the simulator). The headline card names the lender, rate, all-in APR and tenure. "View KFS" selects that lender and clamps the Flex % to its maximum.
+- **Tests:** 3 new tests in test_kfs.py: fixed fee, rate reduction, max_flex and the 409 above it; the scenario note and worst-case total; one priced lender and the active sanction in analyze. Badge ties are broken by total cost.
+- **Gates:** pytest 175 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check of the 3 personas (lender picker, slider max, KFS accept, Active-loan card): 0 console errors.

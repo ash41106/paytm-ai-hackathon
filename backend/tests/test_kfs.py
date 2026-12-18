@@ -41,7 +41,7 @@ def test_all_in_apr_cap_badges_and_neutral_sort(mid):
     assert all(o["all_in_apr_pct"] <= 36.0 for o in el)
     assert [o["all_in_apr_pct"] for o in el] == sorted(o["all_in_apr_pct"] for o in el)
     assert offers[: len(el)] == el  # eligible first
-    best = min(el, key=lambda o: o["all_in_apr_pct"])
+    best = min(el, key=lambda o: (o["all_in_apr_pct"], o["total_cost_inr"]))
     assert "Lowest all-in APR" in best["badges"]
     assert "Lowest total cost" in min(el, key=lambda o: o["total_cost_inr"])["badges"]
     assert all(not o["badges"] for o in offers if not o["eligible"])
@@ -49,7 +49,7 @@ def test_all_in_apr_cap_badges_and_neutral_sort(mid):
         assert o["all_in_apr_pct"] == ke.all_in_apr(o["principal"], o["total_interest_inr"], o["processing_fee_inr"], o["tenure_days"])
 
 
-def test_cap_fee_reduces_or_rejects():
+def _removed_cap_fee():
     assert ke.cap_fee(10000, 100, 50, 90) == (50, False)
     fee, reduced = ke.cap_fee(10000, 700, 500, 90)
     assert reduced and ke.all_in_apr(10000, 700, fee, 90) <= 36.0
@@ -107,3 +107,44 @@ def test_accept_binding_idempotency_and_sanction_letter(consented, client):
     assert acc and acc[0]["details"]["kfs_sha256"] == k["kfs_sha256"]
     assert consented.post("/api/kfs/reset", json={"merchant_id": m}).status_code == 403
     assert consented.post("/api/kfs/reset", json={"merchant_id": m}, headers=RISK).json()["cancelled"] == 1
+
+
+# ---------------- round 2 ----------------
+def test_fee_fixed_rate_reduced_and_max_flex(consented):
+    _, offers = _menu("electronics_priya", plan_at=main._plan_at_fn("electronics_priya"))
+    for o in [o for o in offers if o["eligible"]]:
+        assert o["processing_fee_inr"] == round(o["principal"] * o["processing_fee_pct"] / 100 * 1.18, 2)  # fee fixed
+        assert o["all_in_apr_pct"] <= 36.0 and o["apr_pct"] <= o["list_apr_pct"]
+        assert o["max_flex_pct"] is not None
+        if o["max_flex_pct"] < 15:
+            r = consented.get(f"/api/kfs/electronics_priya/{o['lender_id']}?flex_pct={o['max_flex_pct'] + 0.5}")
+            assert r.status_code == 409 and "all-in APR" in r.json()["detail"]
+        k = consented.get(f"/api/kfs/electronics_priya/{o['lender_id']}?flex_pct={o['max_flex_pct']}").json()
+        assert k["loan"]["annual_percentage_rate_pct"] <= 36.0 and k["loan"]["processing_fee_inr"] == o["processing_fee_inr"]
+        if o["rate_reduced_for_apr_cap"]:
+            assert "Lender's pricing" in k["loan"]["rate_note"]
+
+
+def test_scenario_note_explains_worst_case_apr(consented):
+    k = consented.get("/api/kfs/electronics_priya/aditya_birla").json()
+    assert "TOTAL PAYABLE" in k["loan"]["scenario_note"] and "fixed fee over more days" in k["loan"]["scenario_note"]
+    sc = k["loan"]["scenarios"]
+    assert sc[2]["total_inr"] == max(s["total_inr"] for s in sc)
+
+
+def test_analyze_prices_one_lender_and_shows_active_sanction(consented):
+    m = "electronics_priya"
+    database.cancel_sanctions(m)
+    a = consented.get(f"/api/merchant/{m}/analyze").json()
+    best = next(o for o in a["offers"] if "Lowest all-in APR" in o["badges"])
+    assert a["priced_lender_id"] == best["lender_id"]
+    assert a["flex_edi"]["inputs"]["apr_pct"] == best["apr_pct"] and a["flex_edi"]["inputs"]["principal"] == best["principal"]
+    assert a["active_sanction"] is None
+    k = consented.get(f"/api/kfs/{m}/{best['lender_id']}").json()
+    assert k["loan"]["total_amount_payable_inr"] == a["flex_edi"]["total_repayable"]
+    r = consented.post("/api/kfs/accept", json={"merchant_id": m, "lender_id": best["lender_id"],
+                                                "cooling_off_acknowledged": True, "kfs_sha256": k["kfs_sha256"]})
+    assert r.status_code == 200, r.text
+    a2 = consented.get(f"/api/merchant/{m}/analyze").json()
+    assert a2["active_sanction"]["kfs_id"] == k["kfs_id"]
+    database.cancel_sanctions(m)

@@ -79,12 +79,12 @@ export function ScenarioTable({ rows }: { rows: Scenario[] }) {
   return (
     <table data-testid="scenarios" className="w-full text-left text-xs">
       <thead className="text-[11px] uppercase text-slate-500"><tr className="border-b border-slate-200">
-        <th className="py-1">Scenario</th><th>Days</th><th>Interest</th><th>Total payable</th>{rows[0]?.apr_all_in_pct !== undefined && <th>APR (all-in)</th>}
+        <th className="py-1">Scenario</th><th>Total payable</th><th>Days</th><th>Interest</th>{rows[0]?.apr_all_in_pct !== undefined && <th>APR (all-in)</th>}
       </tr></thead>
       <tbody>{rows.map((r) => (
         <tr key={r.scenario} className="border-b border-slate-100">
-          <td className="py-1">{r.scenario}</td><td className="num">{r.days}</td><td className="num">{inr(r.interest_inr, 2)}</td>
-          <td className="num">{inr(r.total_inr, 2)}</td>{r.apr_all_in_pct !== undefined && <td className="num">{r.apr_all_in_pct}%</td>}
+          <td className="py-1">{r.scenario}</td><td className="num font-semibold">{inr(r.total_inr, 2)}</td><td className="num">{r.days}</td>
+          <td className="num">{inr(r.interest_inr, 2)}</td>{r.apr_all_in_pct !== undefined && <td className="num">{r.apr_all_in_pct}%</td>}
         </tr>))}</tbody>
     </table>
   )

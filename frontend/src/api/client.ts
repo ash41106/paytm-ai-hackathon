@@ -45,8 +45,8 @@ export const api = {
   toggleConsent: (subject_id: SubjectId, action: 'grant' | 'revoke') =>
     request<ConsentStatus>('POST', '/api/consent/toggle', { subject_id, action }),
   analyze: (id: MerchantId) => request<Analysis>('GET', `/api/merchant/${id}/analyze`),
-  flexSim: (merchant_id: MerchantId, flex_pct: number, principal?: number) =>
-    request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}) }),
+  flexSim: (merchant_id: MerchantId, flex_pct: number, principal?: number, apr_pct?: number) =>
+    request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}), ...(apr_pct ? { apr_pct } : {}) }),
   flexCollections: (merchant_id: MerchantId) =>
     request<CollectionsRun>('POST', '/api/flex-edi/collections/run', { merchant_id }),
   kfs: (id: MerchantId, lender: LenderId, flex_pct: number, lang: 'en' | 'hi' = 'en') =>

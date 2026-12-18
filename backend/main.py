@@ -198,7 +198,8 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
     cfs = counterfactuals(get_scorecard(), feats, fraud, sr["score"], uw["limit"], uw["decision"])
     offers = kfs_engine.offer_menu(sr["score"], uw["limit"], apr_for(sr["score"]), feats["cashflow_volatility_index"],
                                    fraud["is_fraud_flagged"], decline_title=(uw["rejection"] or {}).get("title"),
-                                   plan_for=_plan_fn(merchant_id), under_review=bool(fraud.get("refer_for_review")))
+                                   plan_for=_plan_fn(merchant_id), under_review=bool(fraud.get("refer_for_review")),
+                                   plan_at=_plan_at_fn(merchant_id))
     reasons_txt = [r["text"] for r in sr["reason_codes"]]
     subject = mask_upi(persona["upi"])
     # By design every credit decision SHOWN to a borrower is logged (RBI digital-lending audit trail: the reason codes
@@ -221,6 +222,9 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
     if fraud.get("refer_for_review"):  # idempotent: one OPEN case per merchant
         db.enqueue_review(merchant_id, subject, fraud["model_version"], fraud["circular_fraud_score"],
                           [f"{r['code']}: {r['text']}" for r in fraud["reason_codes"]] or fraud["evidence"])
+    # one lender everywhere: the slider, headline card and KFS default to the eligible offer with the lowest all-in APR
+    priced = next((o for o in offers if o["eligible"] and "Lowest all-in APR" in o["badges"]), None)
+    flex_view = _flex(merchant_id, uw, principal=priced["principal"], apr=priced["apr_pct"]) if priced else _flex(merchant_id, uw)
     fraud_public = {k: v for k, v in fraud.items() if k != "graph"}
     rejection = uw["rejection"]
     return {
@@ -237,7 +241,9 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
         "counterfactuals": cfs,
         "offers": offers,
         "forecast": forecast_14d(merchant_id),
-        "flex_edi": _flex(merchant_id, uw),
+        "flex_edi": flex_view,
+        "priced_lender_id": priced["lender_id"] if priced else None,
+        "active_sanction": db.active_sanction(merchant_id),
         "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
 
@@ -247,6 +253,11 @@ def flex_simulate(body: FlexSimRequest):
     require_consent(body.merchant_id)
     uw = _underwrite(body.merchant_id)
     return _flex(body.merchant_id, uw, body.flex_pct, body.principal, body.apr_pct, body.tenure_days, body.floor, body.cap)
+
+
+def _plan_at_fn(mid: str):
+    s = _settlements(mid)
+    return lambda p, apr, pct: flex_edi_engine.plan(s, p, apr, pct)
 
 
 def _plan_fn(mid: str):
@@ -259,20 +270,21 @@ def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: 
     uw = _underwrite(merchant_id)
     offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                    uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
-                                   under_review=bool(uw["fraud"].get("refer_for_review")))
+                                   under_review=bool(uw["fraud"].get("refer_for_review")),
+                                   plan_for=_plan_fn(merchant_id), plan_at=_plan_at_fn(merchant_id))
     offer = next(o for o in offers if o["lender_id"] == lender_id)
     if not offer["eligible"]:
         raise HTTPException(status_code=409, detail=f"Not eligible with this lender: {offer['ineligible_reason']}")
     persona = {**PERSONAS[merchant_id], "upi_masked": mask_upi(PERSONAS[merchant_id]["upi"])}
     sim = flex_edi_engine.simulate(_settlements(merchant_id), offer["principal"], offer["apr_pct"],
                                    flex_edi_engine.TARGET_TENURE_DAYS, flex_pct)
-    # the chosen Flex % changes the tenure, so the all-in APR cap is re-applied to this exact schedule
-    full_fee = round(offer["principal"] * offer["processing_fee_pct"] / 100 * 1.18, 2)
-    capped = kfs_engine.cap_fee(offer["principal"], sim["tenure"]["expected_interest_inr"], full_fee,
-                                sim["tenure"]["expected_days"])
-    if capped is None:
-        raise HTTPException(status_code=409, detail=f"All-in APR would exceed the {kfs_engine.APR_CAP_ALL_IN:g}% cap at this Flex %")
-    offer = {**offer, "processing_fee_inr": capped[0], "fee_reduced_for_apr_cap": capped[1]}
+    # the lender's fee is fixed: a Flex % whose shorter tenure pushes the all-in APR over the cap is not offered
+    t = sim["tenure"]
+    if kfs_engine.all_in_apr(offer["principal"], t["expected_interest_inr"], offer["processing_fee_inr"],
+                             t["expected_days"]) > kfs_engine.APR_CAP_ALL_IN:
+        raise HTTPException(status_code=409, detail=f"At {sim['inputs']['flex_pct']}% the all-in APR with this lender would "
+                                                    f"exceed {kfs_engine.APR_CAP_ALL_IN:g}%; choose at most "
+                                                    f"{offer['max_flex_pct']}% or another lender")
     return kfs_engine.build_kfs(persona, offer, sim, lang=lang)
 
 

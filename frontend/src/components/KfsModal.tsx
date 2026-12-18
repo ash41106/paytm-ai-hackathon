@@ -93,7 +93,7 @@ export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAcc
                 ['Borrower', `${kfs.borrower.name} · ${kfs.borrower.business ?? ''} · ${kfs.borrower.upi}`],
                 ['Loan type', kfs.loan.type],
                 [L('principal', 'Sanctioned principal'), inr(kfs.loan.principal_inr)],
-                ['Nominal interest rate', `${kfs.loan.nominal_interest_rate_pct}% p.a.`],
+                ['Nominal interest rate', `${kfs.loan.nominal_interest_rate_pct}% p.a.${kfs.loan.rate_note ? ` (${kfs.loan.rate_note})` : ''}`],
                 [L('apr', 'Annual Percentage Rate (APR, all-inclusive)'), `${kfs.loan.annual_percentage_rate_pct}% (${kfs.loan.apr_cap_note})`],
                 ['Tenure', kfs.loan.hits_max_tenure
                   ? `Not repaid within the ${kfs.loan.max_tenure_days}-day maximum at this %: ${inr(kfs.loan.max_tenure_conversion.residual_inr, 2)} converts to a fixed EDI of ${inr(kfs.loan.max_tenure_conversion.conversion_edi_inr, 2)}/day for ${kfs.loan.max_tenure_conversion.conversion_days} days (total ${kfs.loan.expected_tenure_days} days)`
