@@ -29,3 +29,12 @@ Read `HANDOVER.md` and `README.md` first. Do not break the verified demo numbers
 
 Tester output: write `qa/<feature-slug>/score_round<N>.md` containing the score table, the total, and a **prioritised, concrete fix list** (file:line, what is wrong, expected behaviour). Be strict and independent: a 90+ means a senior fintech judge would find nothing material to criticise.
 Developer output: implement the fixes, add or extend tests in `backend/tests/` (pytest + fastapi TestClient), keep all gates green, and append a short entry to `qa/<feature-slug>/dev_log.md`.
+
+## Real-world production standard (mandatory for every tester and developer, from F3 round 2 onward)
+This is being built for Paytm. Judge and build every feature as if it were going live for millions of Soundbox merchants and Paytm users, not only for a demo. Every score report must include a section **"Real-life readiness"** that checks:
+- **Real data:** would the logic still hold on messy real UPI/Soundbox data (missing days, refunds and reversals, settlement delays T+1, duplicate txns, multiple QRs/handles per merchant, cash sales off-platform, festival seasonality, new merchants with <90 days)? Flag any assumption that only works on our synthetic personas.
+- **Regulation, as written today:** RBI Digital Lending Directions 2025 (LSP role, KFS/APR, cooling-off, DLG limits, direct disbursal, grievance timelines, data storage in India), RBI penal-charges circular, the Fair Practices Code, the DPDP Act 2023 + DPDP Rules 2025 (notice, consent manager, purpose limitation, retention/erasure), and NACH/UPI-Autopay mandate rules for collections. Flag anything a compliance officer would block.
+- **Operational reality:** the NBFC partner integration (who books the loan, the mandate setup, reconciliation, a collections waterfall from the settlement account, failure/retry), latency and scale (p95 at 10k RPS: no per-request model training or full-graph rebuilds), idempotency, monitoring/model drift, fallbacks when a dependency fails.
+- **Unit economics and risk:** would a real credit/risk head sign off on these thresholds, limits and pricing? Are claims (bounce reduction, NPA savings) presented as estimates with stated assumptions?
+- **Fraud/abuse:** how could a real bad actor game this feature, and is it mitigated?
+Score deductions apply for material real-world gaps even if the demo works. Developers must fix real-world gaps where feasible in code (not just copy), and document any remaining production work honestly in HANDOVER "Production roadmap".
