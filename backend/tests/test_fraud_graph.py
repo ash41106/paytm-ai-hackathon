@@ -221,7 +221,7 @@ def test_refer_holds_the_decision(consented, monkeypatch):
     assert a["decision"] == "PENDING_REVIEW" and not any(o["eligible"] for o in a["offers"])
     assert all(o["ineligible_reason"] == "Under manual risk review" for o in a["offers"])
     assert consented.post("/api/kfs/accept", json={"merchant_id": "electronics_priya", "lender_id": "smfg_india",
-                                                   "cooling_off_acknowledged": True}).status_code == 409
+                                                   "cooling_off_acknowledged": True, "kfs_sha256": "0" * 64}).status_code == 409
     logs = consented.get("/api/risk/audit-logs", headers=RISK).json()["logs"]
     assert any(l["event_type"] == "FRAUD_REFER" for l in logs)
     q = consented.get("/api/risk/review-queue", headers=RISK).json()["cases"]

@@ -49,10 +49,10 @@ export const api = {
     request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}) }),
   flexCollections: (merchant_id: MerchantId) =>
     request<CollectionsRun>('POST', '/api/flex-edi/collections/run', { merchant_id }),
-  kfs: (id: MerchantId, lender: LenderId, flex_pct: number) =>
-    request<Kfs>('GET', `/api/kfs/${id}/${lender}?flex_pct=${flex_pct}`),
-  acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number, cooling_off_acknowledged: boolean) =>
-    request<KfsAcceptResult>('POST', '/api/kfs/accept', { merchant_id, lender_id, flex_pct, cooling_off_acknowledged }),
+  kfs: (id: MerchantId, lender: LenderId, flex_pct: number, lang: 'en' | 'hi' = 'en') =>
+    request<Kfs>('GET', `/api/kfs/${id}/${lender}?flex_pct=${flex_pct}&lang=${lang}`),
+  acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number, cooling_off_acknowledged: boolean, kfs_sha256: string) =>
+    request<KfsAcceptResult>('POST', '/api/kfs/accept', { merchant_id, lender_id, flex_pct, cooling_off_acknowledged, kfs_sha256 }),
   checkoutPreapproved: () => request<CheckoutPreapproved>('GET', '/api/checkout/preapproved?user_id=consumer_arjun'),
   checkout: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments = 3) =>
     request<CheckoutResult>('POST', '/api/checkout/evaluate', { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments }),

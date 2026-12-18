@@ -107,16 +107,22 @@ export interface Counterfactual {
 export interface Offer {
   lender_id: LenderId
   lender_name: string
-  highlight: string
+  /** computed over the eligible offers: Lowest all-in APR / Lowest total cost / Fastest disbursal */
+  badges: string[]
   eligible: boolean
   min_score: number
   principal: number
   apr_pct: number
   processing_fee_pct: number
   processing_fee_inr: number
+  fee_reduced_for_apr_cap: boolean
   total_interest_inr: number
+  all_in_apr_pct: number | null
+  total_cost_inr: number | null
   tenure_days: number
   disbursal_tat: string
+  disbursal_rank: number
+  counter_offer: { amount_inr: number; text: string } | null
   ineligible_reason: string | null
 }
 
@@ -275,6 +281,7 @@ export interface Kfs {
     principal_inr: number
     nominal_interest_rate_pct: number
     annual_percentage_rate_pct: number
+    apr_cap_note: string
     tenure_days: number
     expected_tenure_days: number
     max_tenure_days: number
@@ -297,7 +304,14 @@ export interface Kfs {
     fixed_edi_equivalent_inr: number; prepayment: string
   }
   charges: { penal_charges: string; other_charges: string }
-  cooling_off: { period_days: number; text: string }
+  cooling_off: { period_days: number; starts_on: string; ends_on: string; first_deduction_on: string; text: string }
+  recovery: { agents: string; conduct: string }
+  privacy_policy: { lender: string; lsp: string; note: string }
+  kfs_sha256: string
+  kfs_version: string
+  lang: 'en' | 'hi'
+  labels: Record<string, string>
+  translations: Record<string, string>
   disbursal: { direct_bank_to_bank: boolean; text: string }
   grievance_redressal: {
     nodal_officer_lender: { name: string; email: string; phone: string }
@@ -310,7 +324,15 @@ export interface Kfs {
   first_due_date: string
 }
 
-export interface KfsAcceptResult { status: string; decision_id: string; kfs_id: string; message: string; cooling_off_ends: string }
+export interface SanctionLetter {
+  sanction_id: string; issued_by: string; on_behalf_via: string; kfs_id: string; kfs_sha256: string; principal_inr: number
+  nominal_rate_pct: number; all_in_apr_pct: number; expected_total_payable_inr: number; flex_edi_pct: number
+  cooling_off_ends: string; first_deduction_on: string; status: string; terms: string
+}
+export interface KfsAcceptResult {
+  status: string; decision_id?: string; sanction_id: string; kfs_id: string; kfs_sha256: string; lender_name: string
+  message: string; cooling_off_ends: string; first_deduction_on: string; idempotent_replay: boolean; sanction_letter: SanctionLetter
+}
 
 export type CheckoutCategory = 'Electricity Bill' | 'Flight Booking' | 'Hospital'
 export interface CheckoutInstallment { n: number; due: string; amount: number; note: string }

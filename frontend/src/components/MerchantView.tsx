@@ -110,7 +110,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
           )}
 
           <Card title="Neutral multi-lender comparison" icon={<Building2 className="h-4 w-4 text-cyan" />}
-            right={<span className="text-[11px] text-slate-400">RBI DLD 2025 · sorted by APR · no paid ranking</span>}>
+            right={<span className="text-[11px] text-slate-400">RBI DLD 2025 · sorted by all-in APR · badges computed · no paid ranking</span>}>
             <div className="grid gap-3 md:grid-cols-3">
               {a.offers.map((o) => <OfferCard key={o.lender_id} o={o} onView={() => setKfsLender(o.lender_id)} />)}
             </div>
@@ -269,16 +269,19 @@ function OfferCard({ o, onView }: { o: Offer; onView: () => void }) {
   return (
     <div className={`flex flex-col rounded-xl border p-4 ${o.eligible ? 'border-slate-200 bg-white' : 'border-dashed border-slate-200 bg-slate-50 opacity-75'}`}>
       <div className="text-sm font-bold text-navy">{o.lender_name}</div>
-      <div className="mt-0.5 text-[11px] font-semibold text-cyan">{o.highlight}</div>
+      <div className="mt-0.5 flex flex-wrap gap-1">{o.badges.map((b) => <Badge key={b} tone="cyan">{b}</Badge>)}</div>
       {o.eligible ? (
         <>
           <div className="num mt-3 text-2xl font-extrabold text-navy">{inr(o.principal)}</div>
           <dl className="mt-2 space-y-1 text-xs text-slate-600">
-            <Row k="Interest rate" v={`${o.apr_pct}% p.a.`} />
+            <Row k="Interest rate (nominal)" v={`${o.apr_pct}% p.a.`} />
+            <Row k="All-in APR (incl. fee)" v={`${o.all_in_apr_pct}%`} />
             <Row k="Processing fee" v={`${inr(o.processing_fee_inr)} (${o.processing_fee_pct}%+GST)`} />
             <Row k={`Interest (~${o.tenure_days}d expected)`} v={inr(o.total_interest_inr)} />
             <Row k="Disbursal" v={o.disbursal_tat} />
           </dl>
+          {o.fee_reduced_for_apr_cap && <div className="mt-1 text-[11px] text-slate-500">Fee reduced to keep the all-in APR within 36%.</div>}
+          {o.counter_offer && <div className="mt-1 text-[11px] text-slate-500">{o.counter_offer.text}</div>}
           <button onClick={onView} className="mt-4 rounded-lg bg-navy py-2 text-sm font-semibold text-white hover:bg-navy-2">View KFS & Accept</button>
         </>
       ) : (

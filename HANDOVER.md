@@ -42,7 +42,7 @@
 | `fraud_graph.py` | Versioned `CONFIG` (fraud-graph-egonet-v2.0). On-us legs only; refunds/reversals excluded and netted; time-windowed (3-day) round-trip reciprocity; bounded ego-net (≤300 nodes, cycle count + time budget); unique time-ordered loops through the merchant only; loop volume = thinnest leg; multi-window (3/7/30 d) reciprocity; @pt* handles on-us; merchant handles/QRs merged; two-way counterparties always kept in the ego-net; CLEAR / REFER (≥2 signals, or score ≥40 with a non-concentration signal, or truncated search) / BLOCK (score ≥75 with ≥2 signals, or ≥3 signals). REFER → decision PENDING_REVIEW (no offers, KFS accept 409), audit FRAUD_REFER, one OPEN case in `review_queue` with FG reason codes and a 2-working-day SLA (`GET /api/risk/review-queue`); `POST /api/risk/review-queue/{id}/resolve` (RISK_OFFICER, CLEAR/DECLINE + note) stores the outcome in `review_outcomes` and audits `FRAUD_REVIEW_RESOLVED`. CLEAR releases the hold and DECLINE gives REJECTED_FRAUD, but only for the same model version and evidence score. The queue panel is in the Risk view and the PENDING_REVIEW card in the Merchant tab + reason codes; cache keyed on data version. Tests: `tests/test_fraud_graph.py` |
 | `scorecard_ml.py` | XGBoost (monotone constraints) on 6,000 synthetic MSMEs. TreeSHAP gives points: `score = 660 − (22.5/ln2)·Δlog-odds`. Also the limit/APR policy and the counterfactual advisor |
 | `flex_edi_engine.py` | One `plan()` prices Flex (fixed-point tenure, 180-day max + priced fixed-EDI conversion); slow-day carry-forward; calibration (largest % with tenure ≥ 90 → avg ≤ EDI); Fixed vs Flex total cost on the same 90-day replay; 30-day back-test; Trust Charter with per-merchant proofs. Tests: `backend/tests/test_flex_edi.py` |
-| `kfs_engine.py` | 3 simulated NBFCs (Hero FinCorp / Aditya Birla / SMFG), neutral menu, full KFS JSON |
+| `kfs_engine.py` | 3 simulated NBFCs. Neutral menu: principal = policy limit (never above it; SMFG's larger amount is only a counter-offer needing its own approval), cut-offs ≥ 600, all-in APR ≤ 36% (fee reduced, else ineligible), sorted by all-in APR, badges computed over eligible offers. KFS v2: deterministic sha256 + kfs_id, cooling-off dates (ends today+3, first deduction today+4), recovery-agent and privacy fields, EN/हिं labels, sanction-letter stub. Tests: `tests/test_kfs.py` |
 | `checkout_engine.py` | Consumer moment-of-need "Pay in N": NOT_NEEDED when the balance covers the bill; finances only the shortfall (day-0 part ≤ balance, rest auto-debited the day after salary); all-in APR = XIRR of the dated schedule incl. fee; 5 checks (salary stability, bill-pay discipline from due vs paid dates, category line, exposure cap on a ₹27.5k line, FOIR incl. existing EMIs); decline reasons + counter-offer (longer split / smaller amount) |
 | `unit_economics.py` | Paytm P&L: origination 2%, servicing 0.75%, NPA/fraud saved, retention LTV, ₹0 CAC; every assumption is returned |
 | `security.py` | Masking (UPI/PAN/mobile), HMAC tokenize, `require_role`, `require_consent`, rate limiter (100/min/IP), security headers |
@@ -75,7 +75,7 @@
 | GET / POST | `/api/consent/{id}`, `/api/consent/toggle` | `{subject_id, action: grant/revoke}` |
 | GET | `/api/merchant/{id}/analyze` | **consent required**. Full payload + audit log entry |
 | POST | `/api/flex-edi/simulate` | `flex_pct` 5–15, otherwise 422 |
-| GET / POST | `/api/kfs/{merchant}/{lender}`, `/api/kfs/accept` | accept requires `cooling_off_acknowledged=true` |
+| GET / POST | `/api/kfs/{merchant}/{lender}?lang=en|hi`, `/api/kfs/accept`, `/api/kfs/reset` | accept requires `cooling_off_acknowledged=true` and the `kfs_sha256` of the KFS shown (409 KFS_CHANGED if terms changed); one ACTIVE sanction per merchant (retry returns it, `idempotent_replay`); returns the sanction letter. `reset` (RISK_OFFICER) cancels the demo sanction |
 | GET | `/api/checkout/preapproved?user_id=` | consent required. Pre-approved line, free headroom, open loans, balance, latency (the UI calls it automatically) |
 | POST | `/api/checkout/evaluate` | `consumer_arjun` only; consent required. `{merchant_category, checkout_amount, n_instalments 3–6}` → APPROVED / DECLINED (+reasons, counter_offer) / NOT_NEEDED |
 | POST | `/api/checkout/accept` | consent required; `kfs_acknowledged=true` else 422; re-decides atomically against open loans (409 with reasons/counter-offer if no longer eligible); creates the loan, audit `CHECKOUT_CREDIT_SANCTIONED` with consent hash; optional `idempotency_key` |
@@ -139,6 +139,11 @@ Still roadmap (not integrated):
 - Use the stored review outcomes as labels: a precision/recall study, then calibrating the weights; REFER-rate drift monitoring; drift monitoring; a case-management queue UI for REFER with a reason-code appeal (Fair Practices Code).
 - The HMAC salt from a KMS (the code fails closed when `PULSE_ENV=production`). Third-party handles are shown only as masked labels with tokenised ids, under the merchant's consent purpose.
 
+### KFS / multi-lender (F5): still roadmap
+- A real lender API handshake: each NBFC's BRE decides (the LSP only routes; cut-offs and APR adjustments here are simulated), then e-sign, mandate registration, disbursal, and a status machine (SANCTIONED → DISBURSED → ACTIVE → CLOSED) with reconciliation.
+- A full Hindi KFS (the field labels and key clauses are translated now) and other languages; a lawyer-reviewed KFS template.
+- Disbursal-date-driven cooling-off (it currently assumes same-day disbursal).
+
 ---
 
 ## 7. Log
@@ -152,3 +157,4 @@ Still roadmap (not integrated):
 | 2026-12-18 | Claude (F4 dev) | F4 round 1 fixes: ego-net time-ordered loops, refund netting, round-trip reciprocity, REFER/BLOCK with reason codes, on-us scope, bounded compute (50k txns ≈0.3 s), salt fail-closed, UI relabel; 12 tests in `test_fraud_graph.py` | see `qa/f4-fraud-graph/dev_log.md` |
 | 2026-12-18 | Claude (F4 dev) | F4 round 2: REFER holds the decision (PENDING_REVIEW + review queue + FRAUD_REFER audit), multi-window reciprocity, truncation → REFER, decoy-proof ego-net, @pt* handles + merchant handle merge, B2B concentration alone stays CLEAR; 20 F4 tests | see `qa/f4-fraud-graph/dev_log.md` |
 | 2026-12-18 | Claude (F4 dev) | F4 round 3: review resolve endpoint + SLA + stored outcomes + Risk queue panel + merchant PENDING_REVIEW card; real-REFER and multi-QR tests | see `qa/f4-fraud-graph/dev_log.md` |
+| 2026-12-18 | Claude (F5 dev) | F5 round 1: policy-capped principal, 600 floor, all-in APR cap with fee reduction, computed badges + all-in sort, hash-bound idempotent accept, cooling-off dates, Hindi labels, recovery/privacy fields, sanction letter; 13 tests in `test_kfs.py` | see `qa/f5-kfs/dev_log.md` |

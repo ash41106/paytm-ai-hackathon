@@ -84,6 +84,7 @@ class KfsAccept(Strict):
     lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"]
     flex_pct: Optional[float] = Field(None, ge=5, le=15)
     cooling_off_acknowledged: bool
+    kfs_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")  # the hash of the KFS the borrower was shown
 
 
 ConsumerId = Literal["consumer_arjun"]
@@ -254,7 +255,7 @@ def _plan_fn(mid: str):
     return lambda p, apr: flex_edi_engine.plan(s, p, apr, flex_edi_engine.calibrate_flex_pct(s, p, apr))
 
 
-def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], decision_id: str) -> dict:
+def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: str = "en") -> dict:
     uw = _underwrite(merchant_id)
     offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                    uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
@@ -265,7 +266,14 @@ def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], decisi
     persona = {**PERSONAS[merchant_id], "upi_masked": mask_upi(PERSONAS[merchant_id]["upi"])}
     sim = flex_edi_engine.simulate(_settlements(merchant_id), offer["principal"], offer["apr_pct"],
                                    flex_edi_engine.TARGET_TENURE_DAYS, flex_pct)
-    return kfs_engine.build_kfs(persona, offer, sim, decision_id)
+    # the chosen Flex % changes the tenure, so the all-in APR cap is re-applied to this exact schedule
+    full_fee = round(offer["principal"] * offer["processing_fee_pct"] / 100 * 1.18, 2)
+    capped = kfs_engine.cap_fee(offer["principal"], sim["tenure"]["expected_interest_inr"], full_fee,
+                                sim["tenure"]["expected_days"])
+    if capped is None:
+        raise HTTPException(status_code=409, detail=f"All-in APR would exceed the {kfs_engine.APR_CAP_ALL_IN:g}% cap at this Flex %")
+    offer = {**offer, "processing_fee_inr": capped[0], "fee_reduced_for_apr_cap": capped[1]}
+    return kfs_engine.build_kfs(persona, offer, sim, lang=lang)
 
 
 class CollectionsRun(Strict):
@@ -295,28 +303,62 @@ def flex_collections_run(body: CollectionsRun, role: str = Depends(require_role(
 
 @app.get("/api/kfs/{merchant_id}/{lender_id}")
 def kfs_get(merchant_id: MerchantId, lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"],
-            flex_pct: Optional[float] = None):
+            flex_pct: Optional[float] = None, lang: Literal["en", "hi"] = "en"):
     if flex_pct is not None and not 5 <= flex_pct <= 15:
         raise HTTPException(status_code=422, detail="flex_pct must be between 5 and 15")
     require_consent(merchant_id)
-    return _kfs_for(merchant_id, lender_id, flex_pct, "PREVIEW-" + str(int(time.time())))
+    return _kfs_for(merchant_id, lender_id, flex_pct, lang)
 
 
 @app.post("/api/kfs/accept")
 def kfs_accept(body: KfsAccept):
+    """Binding accept: the client sends the sha256 of the KFS it showed; the server recomputes the KFS and refuses
+    (409) if anything changed. One ACTIVE sanction per merchant: a retry returns the existing sanction."""
     consent = require_consent(body.merchant_id)
     if not body.cooling_off_acknowledged:
         raise HTTPException(status_code=422, detail="You must acknowledge the 3-day cooling-off / look-up period")
-    kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct, "ACCEPT-" + str(int(time.time())))
-    did = db.append_audit("KFS_ACCEPTED", mask_upi(PERSONAS[body.merchant_id]["upi"]), model_version="kfs-engine-v1.0",
+    existing = db.active_sanction(body.merchant_id)
+    if existing:
+        return {**existing, "idempotent_replay": True,
+                "message": f"You already have an active sanction ({existing['sanction_id']}) with {existing['lender_name']}; "
+                           f"no second loan was created."}
+    kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct)
+    if kfs["kfs_sha256"] != body.kfs_sha256:
+        raise HTTPException(status_code=409, detail={"code": "KFS_CHANGED", "message": "The terms changed since you viewed "
+                                                     "the KFS. Please review the updated KFS before accepting.",
+                                                     "kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"]})
+    subject = mask_upi(PERSONAS[body.merchant_id]["upi"])
+    sid = "SAN-" + kfs["kfs_sha256"][:12].upper()
+    letter = kfs_engine.sanction_letter(kfs, sid)
+    payload = {"status": "SANCTIONED", "sanction_id": sid, "kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"],
+               "lender_name": kfs["lender"]["name"],
+               "message": f"Sanctioned (simulated). ₹{kfs['loan']['net_disbursed_inr']:,.0f} would be disbursed directly by "
+                          f"{kfs['lender']['name']} to your bank account after e-sign and mandate set-up.",
+               "cooling_off_ends": kfs["cooling_off"]["ends_on"],
+               "first_deduction_on": kfs["cooling_off"]["first_deduction_on"], "sanction_letter": letter}
+    rec, created = db.create_sanction(body.merchant_id, body.lender_id, kfs["kfs_id"], kfs["kfs_sha256"], payload)
+    if not created:  # lost a race with a concurrent accept
+        return {**rec, "idempotent_replay": True, "message": f"You already have an active sanction ({rec['sanction_id']})."}
+    did = db.append_audit("KFS_ACCEPTED", subject, model_version=kfs_engine.KFS_VERSION,
                           decision="LOAN_SANCTIONED", consent_hash=consent["consent_hash"],
                           reason_codes=[f"Lender: {kfs['lender']['name']}", f"Flex-EDI {kfs['repayment']['flex_edi_pct']}%",
                                         "Cooling-off acknowledged"],
-                          details={"kfs_id": kfs["kfs_id"], "principal": kfs["loan"]["principal_inr"],
-                                   "apr": kfs["loan"]["annual_percentage_rate_pct"]})
-    return {"status": "SANCTIONED", "decision_id": did, "kfs_id": kfs["kfs_id"],
-            "message": f"₹{kfs['loan']['net_disbursed_inr']:,.0f} will be disbursed directly by {kfs['lender']['name']} to your bank account.",
-            "cooling_off_ends": kfs["first_due_date"]}
+                          details={"kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"], "sanction_id": sid,
+                                   "principal": kfs["loan"]["principal_inr"], "apr": kfs["loan"]["annual_percentage_rate_pct"]})
+    return {**payload, "decision_id": did, "idempotent_replay": False}
+
+
+class KfsReset(Strict):
+    merchant_id: MerchantId
+
+
+@app.post("/api/kfs/reset")
+def kfs_reset(body: KfsReset, role: str = Depends(require_role("RISK_OFFICER"))):
+    """Demo reset: cancel the merchant's active sanction (RISK_OFFICER only, audited)."""
+    n = db.cancel_sanctions(body.merchant_id)
+    db.append_audit("KFS_DEMO_RESET", mask_upi(PERSONAS[body.merchant_id]["upi"]), decision="SANCTION_CANCELLED",
+                    details={"cancelled": n, "by_role": role})
+    return {"merchant_id": body.merchant_id, "cancelled": n}
 
 
 @app.get("/api/checkout/preapproved")

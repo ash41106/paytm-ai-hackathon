@@ -6,6 +6,9 @@ All lender terms below are simulated for the demo.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from datetime import date, timedelta
 from typing import Any, Callable, Optional
 
@@ -13,56 +16,102 @@ from flex_edi_engine import total_repayable
 
 LENDERS: list[dict[str, Any]] = [
     {"id": "hero_fincorp", "name": "Hero FinCorp Ltd.", "regn": "RBI NBFC-ICC (simulated) N-14.03268",
-     "min_score": 720, "apr_adj": -2.0, "limit_factor": 1.0, "fee_pct": 1.5, "disbursal": "Within 4 hours",
-     "seasonal_tolerant": False, "highlight": "Lowest APR",
+     "min_score": 720, "apr_adj": -2.0, "fee_pct": 1.5, "disbursal": "Within 4 hours",
+     "seasonal_tolerant": False, "disbursal_rank": 3,
      "gro": {"name": "Mr. R. Iyer (Simulated)", "email": "gro@herofincorp.example", "phone": "1800-102-4145"}},
     {"id": "aditya_birla", "name": "Aditya Birla Finance Ltd.", "regn": "RBI NBFC-ICC (simulated) B-13.01271",
-     "min_score": 660, "apr_adj": 0.0, "limit_factor": 1.0, "fee_pct": 2.0, "disbursal": "Instant (< 10 min)",
-     "seasonal_tolerant": False, "highlight": "Balanced APR · Instant Disbursal",
+     "min_score": 660, "apr_adj": 0.0, "fee_pct": 2.0, "disbursal": "Instant (< 10 min)",
+     "seasonal_tolerant": False, "disbursal_rank": 1,
      "gro": {"name": "Ms. S. Kulkarni (Simulated)", "email": "gro@adityabirla.example", "phone": "1800-270-7000"}},
     {"id": "smfg_india", "name": "SMFG India Credit Co. Ltd.", "regn": "RBI NBFC-ICC (simulated) N-07.00791",
-     "min_score": 620, "apr_adj": 1.5, "limit_factor": 1.1, "fee_pct": 2.25, "disbursal": "Same day",
-     "seasonal_tolerant": True, "highlight": "Seasonal-Merchant Friendly",
+     "min_score": 620, "apr_adj": 1.5, "fee_pct": 2.25, "disbursal": "Same day",
+     "seasonal_tolerant": True, "disbursal_rank": 2,
      "gro": {"name": "Mr. A. Nair (Simulated)", "email": "gro@smfgindia.example", "phone": "1800-102-5555"}},
 ]
 
 DEFAULT_TENURE = 90
+POLICY_MIN_SCORE = 600          # no lender cut-off may go below the platform policy cut-off
+APR_CAP_ALL_IN = 36.0           # platform cap, applied to the ALL-IN APR (interest + fees), not just the nominal rate
+COOLING_OFF_DAYS = 3
+KFS_VERSION = "kfs-engine-v2.0"
+
+
+def all_in_apr(principal: float, interest: float, fee: float, days: int) -> float:
+    """All-in annualised cost (simple-interest approximation, as in the KFS): (interest + fees) / principal / years."""
+    return round((interest + fee) / max(principal, 1) * 365 / max(days, 1) * 100, 2) if principal else 0.0
+
+
+def cap_fee(principal: float, interest: float, fee: float, days: int) -> tuple[float, bool] | None:
+    """Keep the all-in APR within the cap by reducing (waiving part of) the processing fee. Returns (fee, reduced),
+    or None when even a zero fee would breach the cap (the offer is then not eligible)."""
+    if all_in_apr(principal, interest, fee, days) <= APR_CAP_ALL_IN:
+        return fee, False
+    allowed = APR_CAP_ALL_IN / 100 * principal * days / 365 - interest
+    if allowed < 0:
+        return None
+    return math.floor(allowed * 100) / 100, True
 
 
 def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool,
                decline_title: str | None = None,
                plan_for: Optional[Callable[[float, float], dict]] = None,
                under_review: bool = False) -> list[dict[str, Any]]:
-    """`plan_for(principal, apr)` is the Flex-EDI engine plan (flex_edi_engine.plan) at the calibrated default %;
-    the card's tenure and interest come from it, so they match the KFS and the simulator exactly."""
+    """Neutral menu. The LSP never offers more than the policy limit: `principal` = the underwriting limit (rounded
+    DOWN to ₹5,000) for every eligible lender. A seasonal-tolerant lender's larger amount is shown only as a
+    `counter_offer` that needs that lender's own approval. Lender cut-offs never go below the 600 policy cut-off.
+    Badges are computed from the eligible offers (lowest all-in APR, lowest total cost, fastest disbursal); the list is
+    sorted by all-in APR with no paid ranking. An offer whose all-in APR would exceed 36% is not shown as eligible.
+    `plan_for(principal, apr)` is the Flex-EDI plan, so tenure and interest match the KFS exactly."""
     seasonal = volatility > 0.6
     out = []
     for L in LENDERS:
-        min_score = L["min_score"] - (40 if (L["seasonal_tolerant"] and seasonal) else 0)
+        min_score = max(POLICY_MIN_SCORE, L["min_score"] - (40 if (L["seasonal_tolerant"] and seasonal) else 0))
         eligible = (not fraud_flagged) and (not under_review) and limit > 0 and score >= min_score
-        factor = L["limit_factor"] * (1.1 if (L["seasonal_tolerant"] and seasonal) else 1.0)
-        principal = int(round(limit * factor / 5000) * 5000) if eligible else 0
+        principal = int(limit // 5000 * 5000) if eligible else 0
         apr = round(base_apr + L["apr_adj"], 2)
         fee = round(principal * L["fee_pct"] / 100 * 1.18, 2)
         pl = plan_for(principal, apr) if (plan_for and principal) else None
         days = pl["expected_days"] if pl else DEFAULT_TENURE
         interest = pl["interest"] if pl else round(total_repayable(principal, apr, days) - principal, 2)
+        fee_reduced = False
+        capped = cap_fee(principal, interest, fee, days) if principal else (fee, False)
+        if capped:
+            fee, fee_reduced = capped
+        apr_all = all_in_apr(principal, interest, fee, days)
+        reason = None
+        if not eligible:
+            reason = ("Circular-trading risk flag" if fraud_flagged
+                      else "Under manual risk review" if under_review
+                      else f"Score {score} below lender cut-off {min_score}" if score < min_score
+                      else (decline_title or "No limit available"))
+        elif capped is None or apr > APR_CAP_ALL_IN:
+            eligible, reason = False, f"All-in APR would exceed the {APR_CAP_ALL_IN:g}% cap"
+        counter = None
+        if eligible and L["seasonal_tolerant"] and seasonal:
+            counter = {"amount_inr": int(limit * 1.1 // 5000 * 5000),
+                       "text": f"{L['name']} may consider up to ₹{int(limit * 1.1 // 5000 * 5000):,} for seasonal merchants, "
+                               f"subject to its own credit approval (not pre-approved)."}
         out.append({
-            "lender_id": L["id"], "lender_name": L["name"], "highlight": L["highlight"],
-            "eligible": eligible, "min_score": min_score, "principal": principal, "apr_pct": apr,
-            "processing_fee_pct": L["fee_pct"], "processing_fee_inr": fee, "total_interest_inr": interest,
-            "tenure_days": days, "disbursal_tat": L["disbursal"],
-            "ineligible_reason": None if eligible else (
-                "Circular-trading risk flag" if fraud_flagged
-                else "Under manual risk review" if under_review
-                else f"Score {score} below lender cut-off {min_score}" if score < min_score
-                else (decline_title or "No limit available")),
+            "lender_id": L["id"], "lender_name": L["name"], "badges": [], "eligible": eligible, "min_score": min_score,
+            "principal": principal if eligible else 0, "apr_pct": apr, "all_in_apr_pct": apr_all if eligible else None,
+            "processing_fee_pct": L["fee_pct"], "processing_fee_inr": fee if eligible else 0.0,
+            "fee_reduced_for_apr_cap": fee_reduced and eligible,
+            "total_interest_inr": interest if eligible else 0.0,
+            "total_cost_inr": round(interest + fee, 2) if eligible else None,
+            "tenure_days": days, "disbursal_tat": L["disbursal"], "disbursal_rank": L["disbursal_rank"],
+            "counter_offer": counter, "ineligible_reason": reason,
         })
-    # neutral display: sorted by APR, with no paid ranking (RBI DLD 2025, para on LSP neutrality)
-    return sorted(out, key=lambda o: (not o["eligible"], o["apr_pct"]))
+    el = [o for o in out if o["eligible"]]
+    if el:
+        min(el, key=lambda o: o["all_in_apr_pct"])["badges"].append("Lowest all-in APR")
+        min(el, key=lambda o: o["total_cost_inr"])["badges"].append("Lowest total cost")
+        min(el, key=lambda o: o["disbursal_rank"])["badges"].append("Fastest disbursal")
+    # neutral display: eligible first, sorted by all-in APR; no paid ranking (RBI DLD 2025)
+    return sorted(out, key=lambda o: (not o["eligible"], o["all_in_apr_pct"] or 0, o["apr_pct"]))
 
 
-def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[str, Any]:
+def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str = "", lang: str = "en",
+              today: date | None = None) -> dict[str, Any]:
     """KFS for one lender offer. `sim` is flex_edi_engine.simulate() for this offer's principal and APR: the tenure,
     interest, total payable, max-tenure conversion and Trust Charter are all taken from it (one source of truth)."""
     L = next(l for l in LENDERS if l["id"] == offer["lender_id"])
@@ -72,11 +121,12 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
     flex_pct, floor, cap = inp["flex_pct"], inp["floor"], inp["cap"]
     expected_days, max_days = ten["expected_days"], ten["max_days"]
     interest = ten["expected_interest_inr"]
-    today = date.today()
-    # APR including fees, the all-in annualised cost the RBI requires (simple-interest approximation)
-    all_in_apr = round((interest + fee) / max(principal, 1) * 365 / expected_days * 100, 2) if principal else 0
-    return {
-        "kfs_id": f"KFS-{offer['lender_id'].upper()[:4]}-{decision_id[-8:]}",
+    today = today or date.today()
+    apr_all = all_in_apr(principal, interest, fee, expected_days)
+    cool_end = today + timedelta(days=COOLING_OFF_DAYS)
+    first_ded = cool_end + timedelta(days=1)
+    core = {
+        "kfs_version": KFS_VERSION,
         "generated_on": today.isoformat(),
         "regulatory_basis": "RBI (Digital Lending) Directions, 2025 · KFS format per RBI circular on Key Facts Statement",
         "lender": {"name": L["name"], "registration": L["regn"], "type": "Regulated Entity (NBFC)"},
@@ -87,7 +137,8 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
             "type": "Working Capital Term Loan with Flex-EDI (revenue-linked repayment)",
             "principal_inr": principal,
             "nominal_interest_rate_pct": offer["apr_pct"],
-            "annual_percentage_rate_pct": all_in_apr,
+            "annual_percentage_rate_pct": apr_all,
+            "apr_cap_note": f"Platform cap: all-in APR (interest + fees) ≤ {APR_CAP_ALL_IN:g}%.",
             "tenure_days": expected_days,
             "expected_tenure_days": expected_days,
             "max_tenure_days": max_days,
@@ -95,7 +146,9 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
             "hits_max_tenure": ten["hits_max_tenure"],
             "max_tenure_conversion": mt,
             "processing_fee_inr": fee,
-            "processing_fee_note": f"{offer['processing_fee_pct']}% + 18% GST, deducted upfront",
+            "processing_fee_note": (f"{offer['processing_fee_pct']}% + 18% GST, deducted upfront"
+                                    + (f"; reduced to keep the all-in APR within {APR_CAP_ALL_IN:g}%"
+                                       if offer.get("fee_reduced_for_apr_cap") else "")),
             "total_interest_inr": interest,
             "total_amount_payable_inr": ten["expected_total_repayable"],
             "cost_vs_fixed_edi": sim["cost_comparison"],
@@ -134,10 +187,25 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
             "other_charges": "None. No charge exists that is not listed in this KFS (RBI DLD 2025).",
         },
         "cooling_off": {
-            "period_days": 3,
-            "text": "You can exit the loan within 3 days of disbursal by repaying the principal and pro-rata APR. "
-                    "No penalty and no processing-fee retention beyond the actual cost (look-up period).",
+            "period_days": COOLING_OFF_DAYS,
+            "starts_on": today.isoformat(),
+            "ends_on": cool_end.isoformat(),
+            "first_deduction_on": first_ded.isoformat(),
+            "text": (f"Cooling-off: {COOLING_OFF_DAYS} days, from disbursal ({today.isoformat()}, assumed same day) to the end "
+                     f"of {cool_end.isoformat()}. During it nothing is deducted. To exit, repay the principal plus interest "
+                     f"for the days used; there is no penalty and the processing fee is refunded (no third-party cost is "
+                     f"retained). The first Flex-EDI deduction is on {first_ded.isoformat()}."),
         },
+        "recovery": {
+            "agents": "No recovery agent is engaged while Flex-EDI deductions run. If the loan converts after day "
+                      f"{max_days}, recovery is by the lender's own staff or its RBI-compliant agency (simulated: "
+                      f"'{L['name'].split(' ')[0]} Collections'); the agency name is notified to you in advance.",
+            "conduct": "Contact only 8 am–7 pm, no harassment or contact of third parties, agents carry an ID and "
+                       "authorisation letter (RBI Fair Practices Code / outsourcing directions).",
+        },
+        "privacy_policy": {"lender": f"https://{L['id'].replace('_', '')}.example/privacy",
+                           "lsp": "https://paytm.example/lending/privacy",
+                           "note": "Data is stored in India and used only for the consented purpose."},
         "disbursal": {"direct_bank_to_bank": True,
                       "text": "Funds go directly from the lender's account to the borrower's bank account. No pass-through or pool account of the LSP."},
         "grievance_redressal": {
@@ -150,5 +218,51 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
                                               "actual deductions follow your actual sales.",
                                      "weeks": sim["schedule"]},
         "data_privacy": "Data is used only for the consented purpose (CREDIT_UW_90D) under the DPDP Act 2023. You can revoke consent at any time in the app.",
-        "first_due_date": (today + timedelta(days=1)).isoformat(),
+        "first_due_date": first_ded.isoformat(),
     }
+    digest = hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    kfs = {"kfs_id": f"KFS-{offer['lender_id'].upper()[:4]}-{digest[:10].upper()}", "kfs_sha256": digest, **core,
+           "lang": lang, "labels": LABELS.get(lang, LABELS["en"]),
+           "translations": TRANSLATIONS_HI if lang == "hi" else {}}
+    return kfs
+
+
+def sanction_letter(kfs: dict, sanction_id: str) -> dict[str, Any]:
+    """Sanction-letter stub issued in the lender's name (the e-sign / mandate steps are simulated)."""
+    loan = kfs["loan"]
+    return {
+        "sanction_id": sanction_id, "issued_by": kfs["lender"]["name"], "on_behalf_via": "Paytm (LSP)",
+        "borrower": kfs["borrower"], "kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"],
+        "principal_inr": loan["principal_inr"], "nominal_rate_pct": loan["nominal_interest_rate_pct"],
+        "all_in_apr_pct": loan["annual_percentage_rate_pct"], "expected_total_payable_inr": loan["total_amount_payable_inr"],
+        "flex_edi_pct": kfs["repayment"]["flex_edi_pct"], "cooling_off_ends": kfs["cooling_off"]["ends_on"],
+        "first_deduction_on": kfs["cooling_off"]["first_deduction_on"],
+        "status": "SANCTIONED (simulated: e-sign, mandate registration and disbursal are not integrated)",
+        "terms": "This sanction is governed by the Key Fact Statement identified above; any change needs a fresh KFS.",
+    }
+
+
+LABELS: dict[str, dict[str, str]] = {
+    "en": {"title": "Key Fact Statement", "A": "A. Loan details", "B": "B. Repayment: Flex-EDI", "C": "C. Charges",
+           "D": "D. Borrower protections", "E": "E. Grievance redressal", "F": "F. Recovery and privacy",
+           "principal": "Sanctioned principal", "apr": "Annual Percentage Rate (APR, all-inclusive)",
+           "total": "Total amount payable", "net": "Net amount disbursed", "cooling": "Cooling-off / look-up",
+           "recovery": "Recovery agents", "privacy": "Privacy policy", "accept": "Accept"},
+    "hi": {"title": "मुख्य तथ्य विवरण (KFS)", "A": "क. ऋण विवरण", "B": "ख. चुकौती: फ्लेक्स-EDI", "C": "ग. शुल्क",
+           "D": "घ. उधारकर्ता सुरक्षा", "E": "ङ. शिकायत निवारण", "F": "च. वसूली और गोपनीयता",
+           "principal": "स्वीकृत मूलधन", "apr": "वार्षिक प्रतिशत दर (APR, सभी शुल्क सहित)",
+           "total": "कुल देय राशि", "net": "खाते में मिलने वाली राशि", "cooling": "कूलिंग-ऑफ अवधि",
+           "recovery": "वसूली एजेंट", "privacy": "गोपनीयता नीति", "accept": "स्वीकार करें"},
+}
+
+TRANSLATIONS_HI: dict[str, str] = {
+    "cooling_off": "कूलिंग-ऑफ: वितरण से 3 दिन। इस दौरान कोई कटौती नहीं होगी। बाहर निकलने के लिए मूलधन और इस्तेमाल किए "
+                   "गए दिनों का ब्याज चुकाएँ; कोई जुर्माना नहीं, प्रोसेसिंग शुल्क वापस।",
+    "no_sales_day": "जिस दिन बिक्री शून्य हो, उस दिन कोई कटौती नहीं।",
+    "prepayment": "कभी भी पूरा चुका सकते हैं; कोई फोरक्लोज़र शुल्क नहीं।",
+    "penal_charges": "फ्लेक्स-EDI पर कोई दंड शुल्क नहीं।",
+    "other_charges": "इस KFS में लिखे शुल्क के अलावा कोई शुल्क नहीं।",
+    "recovery": "फ्लेक्स-EDI कटौती चलते समय कोई वसूली एजेंट नहीं। संपर्क केवल सुबह 8 से शाम 7 बजे तक, कोई उत्पीड़न नहीं।",
+    "privacy": "आपका डेटा भारत में रखा जाता है और केवल आपकी सहमति वाले उद्देश्य के लिए उपयोग होता है।",
+    "disbursal": "पैसा सीधे ऋणदाता से आपके बैंक खाते में आता है; Paytm के किसी पूल खाते से नहीं।",
+}

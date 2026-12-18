@@ -94,6 +94,17 @@ def init_db() -> None:
             model_version TEXT NOT NULL,
             resolved_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS merchant_sanctions (
+            sanction_id TEXT PRIMARY KEY,
+            merchant_id TEXT NOT NULL,
+            lender_id TEXT NOT NULL,
+            kfs_id TEXT NOT NULL,
+            kfs_sha256 TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('ACTIVE','CANCELLED')),
+            created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_sanction_active ON merchant_sanctions(merchant_id) WHERE status = 'ACTIVE';
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -376,3 +387,31 @@ def latest_review_outcome(merchant_id: str) -> dict[str, Any] | None:
         r = c.execute("SELECT * FROM review_outcomes WHERE merchant_id = ? ORDER BY case_id DESC LIMIT 1",
                       (merchant_id,)).fetchone()
     return dict(r) if r else None
+
+
+def active_sanction(merchant_id: str) -> dict[str, Any] | None:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT payload FROM merchant_sanctions WHERE merchant_id = ? AND status = 'ACTIVE'",
+                      (merchant_id,)).fetchone()
+    return json.loads(r["payload"]) if r else None
+
+
+def create_sanction(merchant_id: str, lender_id: str, kfs_id: str, kfs_sha256: str, payload: dict[str, Any]) -> tuple[dict, bool]:
+    """One ACTIVE sanction per merchant (partial unique index). Returns (record, created). A retry or a double click
+    returns the existing sanction instead of creating a second loan."""
+    with _lock, _conn() as c:
+        cur = c.execute("INSERT OR IGNORE INTO merchant_sanctions (sanction_id, merchant_id, lender_id, kfs_id, kfs_sha256, "
+                        "payload, status, created_at) VALUES (?,?,?,?,?,?,'ACTIVE',?)",
+                        (payload["sanction_id"], merchant_id, lender_id, kfs_id, kfs_sha256, json.dumps(payload),
+                         _now().isoformat()))
+        if cur.rowcount == 1:
+            return payload, True
+        r = c.execute("SELECT payload FROM merchant_sanctions WHERE merchant_id = ? AND status = 'ACTIVE'",
+                      (merchant_id,)).fetchone()
+    return json.loads(r["payload"]), False
+
+
+def cancel_sanctions(merchant_id: str) -> int:
+    with _lock, _conn() as c:
+        return c.execute("UPDATE merchant_sanctions SET status = 'CANCELLED' WHERE merchant_id = ? AND status = 'ACTIVE'",
+                         (merchant_id,)).rowcount
