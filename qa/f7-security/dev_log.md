@@ -18,3 +18,12 @@
   - The conftest `AuthClient` maps old-style calls to the data principal's own token (X-Role RISK_OFFICER → a real officer token), so all earlier tests still exercise real auth. Reset tests now do maker-checker.
   - `smoke_test.py` logs in and adds anonymous-401, IDOR-403, checkpoint and anchored checks.
 - **Gates:** pytest 211 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0 (0 console errors). Headless check of the Risk/fraud view and the merchant Bridge flow: 0 console errors.
+
+## Round 2 fixes (score_round2.md, 87/100: items 1–3 plus the UI caveat)
+1. **No constant secrets.** When `PULSE_JWT_SECRET`, `PULSE_TOKEN_SALT` or `PULSE_AUDIT_KEY` is unset in demo mode, a random 32-byte per-process secret is used (`security._ephemeral`, with a log warning). Production still fails closed.
+   - Restarts: tokens become invalid, and the client drops the cached token and logs in again once on a 401. Pseudonymous `tok_` ids change, and older checkpoints no longer verify. HANDOVER documents this and says to set the env vars for a stable hosted demo.
+   - Test: two subprocesses get different JWT, salt and audit keys, and the old literals are gone from the source.
+2. **Login lockout.** A new `login_attempts` table. 5 failures lock the account for 15 minutes; the lock is checked before the PIN, so even the right PIN gets 423. Audit rows are coalesced: at most one LOGIN_FAILED per user per minute (with `coalesced_failures`), plus one LOGIN_LOCKED. Success resets the counter. Tested: 401×4 → 423 → 423 with the right PIN, ≤ 1 LOGIN_FAILED row, other accounts unaffected.
+3. **Checkpoint stub labelled.** The file is now `<db>.checkpoints.WORM-STUB.jsonl`, each record has `storage: "WORM-STUB"`, and the endpoints return the production note (S3 Object Lock, compliance mode, separate account). The Risk audit card has an anchor bar ("Sign checkpoint" / "Verify anchor") that shows the stub label.
+4. **UI caveat verified.** On a fresh DB, each persona (Ramesh, Priya, Vikram) shows the consent gate. "Grant" uses that persona's own demo login, and the analysis then loads ("Signed in: <persona>"). 0 console errors with no filter.
+- **Gates:** pytest 214 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Fresh-DB headless check of 3 personas plus the anchor bar: 0 console errors.

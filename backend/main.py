@@ -192,9 +192,15 @@ def login(body: Login):
     """DEMO login (persona picker). Disabled in production, where the Paytm app session / OIDC issues the token."""
     if os.environ.get("PULSE_ENV", "demo").lower() == "production":
         raise HTTPException(status_code=404, detail="Demo login is disabled in production")
+    locked = db.login_locked_until(body.username)
+    if locked:  # checked BEFORE the PIN, so a locked account cannot be probed
+        raise HTTPException(status_code=423, detail=f"Account locked after {db.LOCKOUT_FAILURES} failed attempts until {locked}")
     if body.pin != DEMO_PIN:
-        db.append_audit("LOGIN_FAILED", body.username)
+        r = db.login_failed(body.username)
+        if r["locked_until"]:
+            raise HTTPException(status_code=423, detail=f"Account locked for {db.LOCKOUT_MINUTES} minutes after {db.LOCKOUT_FAILURES} failed attempts")
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    db.login_succeeded(body.username)
     u = DEMO_USERS[body.username]
     token = issue_token(body.username, u["role"], u["merchant_id"])
     return {"access_token": token, "token_type": "bearer", "expires_in": 1800, "sub": body.username, **u}
@@ -797,7 +803,7 @@ def risk_audit(limit: int = 60, role: str = Depends(require_role("RISK_OFFICER")
 def audit_checkpoint(user: dict = Depends(require_staff)):
     """Sign the chain head (HMAC, KMS key in production) and append it to the WORM export file."""
     cp = db.write_checkpoint()
-    return {**cp, "export": str(db.CHECKPOINT_PATH.name)}
+    return {**cp, "export": str(db.CHECKPOINT_PATH.name), "storage": db.CHECKPOINT_STORAGE}
 
 
 @app.get("/api/risk/audit/verify")

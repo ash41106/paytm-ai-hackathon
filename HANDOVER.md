@@ -17,6 +17,7 @@
 | README (Mermaid), start.bat, start.sh | ✅ Done |
 | Round-1 pitch | ✅ `PITCH.md` (see the note in section 6) |
 
+**Secrets in demo mode:** if `PULSE_JWT_SECRET`, `PULSE_AUDIT_KEY` or `PULSE_TOKEN_SALT` is unset, a RANDOM per-process secret is used (with a log warning). A backend restart therefore invalidates tokens (the UI logs in again automatically), changes pseudonymous `tok_` ids and makes older checkpoints unverifiable. Set the three env vars for a stable hosted demo.
 **Pin the demo date (optional):** set env `PULSE_DEMO_DATE=2026-12-19` before starting the backend so every date and figure stays fixed (default: the system date).
 **How to run:** double-click `start.bat` (Windows), or run `./start.sh`. The UI is at http://localhost:5173 and the API docs at http://localhost:8000/docs.
 **How to verify:** with the backend running, `backend\.venv\Scripts\python smoke_test.py` should end with `FAILURES: 0`.
@@ -82,9 +83,9 @@
 | POST | `/api/checkout/evaluate` | `consumer_arjun` only; consent required. `{merchant_category, checkout_amount, n_instalments 3–6}` → APPROVED / DECLINED (+reasons, counter_offer) / NOT_NEEDED |
 | POST | `/api/checkout/accept` | consent required; `kfs_acknowledged=true` else 422; re-decides atomically against open loans (409 with reasons/counter-offer if no longer eligible); creates the loan, audit `CHECKOUT_CREDIT_SANCTIONED` with consent hash; optional `idempotency_key` |
 | POST | `/api/checkout/reset` | demo reset of the user's checkout loans. Maker-checker: officer 1 gets `PENDING_SECOND_APPROVAL` + `approval_id`, a different officer completes it (the UI does both demo logins in one click); or the consumer itself with `PULSE_DEMO_MODE=1` and consent. Audited with requester and approver |
-| POST / GET | `/api/auth/login`, `/api/auth/me` | demo login (username = persona id or `risk.officer.1`/`.2`, PIN `1234`) → HS256 JWT, 30 min; disabled when `PULSE_ENV=production`; secret `PULSE_JWT_SECRET` (required in production) |
+| POST / GET | `/api/auth/login`, `/api/auth/me` | demo login (username = persona id or `risk.officer.1`/`.2`, PIN `1234`) → HS256 JWT, 30 min; disabled when `PULSE_ENV=production`; secret `PULSE_JWT_SECRET` (required in production). Lockout: 5 wrong PINs → 423 for 15 min (checked before the PIN); LOGIN_FAILED audit rows coalesced (≤ 1/user/min) |
 | GET / POST | `/api/me/data`, `/api/me/correct`, `/api/me/erase` | DPDP access / correction (name, business, city) / erasure (audit kept pseudonymised; refused with an active loan) for the caller's own data |
-| POST / GET | `/api/risk/audit/checkpoint`, `/api/risk/audit/verify`, `/api/risk/retention/purge` | RISK_OFFICER: HMAC-signed chain-head checkpoint to `<db>.checkpoints.jsonl` (WORM stub, key `PULSE_AUDIT_KEY`), verification against it, retention purge |
+| POST / GET | `/api/risk/audit/checkpoint`, `/api/risk/audit/verify`, `/api/risk/retention/purge` | RISK_OFFICER: HMAC-signed chain-head checkpoint to `<db>.checkpoints.WORM-STUB.jsonl` (a labelled stub; production: S3 Object Lock in a separate account; key `PULSE_AUDIT_KEY`), verification against it, retention purge |
 | POST | `/api/economics/simulate` | strict ranges |
 | GET / POST | `/api/consent/nudge/{id}`, `/api/consent/nudge` | separate marketing-nudge consent (CREDIT_OFFER_NUDGE), audited |
 | GET | `/api/forecast/{id}/backtest` | RISK_OFFICER; WAPE, band quantiles, coverage |
@@ -185,3 +186,4 @@ Still roadmap (not integrated):
 | 2026-12-18 | Claude (F6 dev) | F6 round 3: proactive offer = no-fee Bridge (expected gap, slow-sales upper option, crunch-window tenure, all-in = rate), no principal inflation, withheld with NO_COMPLIANT_PRICING when no lender fits; Bridge KFS + accept | see `qa/f6-forecast/dev_log.md` |
 | 2026-12-19 | Claude (F6 dev) | F6 round 4: gap/offer monotone in opening cash (property test), honest repayment headline (repaid in window, rolls into Flex, total days), bridge ≤ 1 per 90 days + fee-waived note, `PULSE_DEMO_DATE` pin | see `qa/f6-forecast/dev_log.md` |
 | 2026-12-19 | Claude (F7 dev) | F7 round 1: JWT demo login (X-Role ignored), ownership checks, principal-only consent with notice artefact, PII-minimal personas, token reviewer + maker-checker, DPDP access/correction/erasure + retention purge, HMAC audit checkpoints, rate limit per subject+IP, HSTS; UI login per actor; `test_security.py` | see `qa/f7-security/dev_log.md` |
+| 2026-12-19 | Claude (F7 dev) | F7 round 2: random per-process demo secrets (no constants), login lockout 5/15 min with coalesced audit, checkpoint WORM-STUB labelling + UI anchor bar, UI auto re-login on 401; fresh-DB headless check of all 3 personas | see `qa/f7-security/dev_log.md` |

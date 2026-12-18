@@ -171,3 +171,43 @@ def test_security_headers_and_fail_closed(client, monkeypatch):
     with pytest.raises(RuntimeError):
         security._jwt_secret()
     assert client.post("/api/auth/login", json={"username": RAMESH, "pin": "1234"}, raw=True).status_code == 404
+
+
+# ---------------- round 2 ----------------
+def test_demo_secrets_are_random_per_process(monkeypatch):
+    import subprocess
+    import sys
+    code = "import security, database; print(security.JWT_SECRET.hex(), security.TOKEN_SALT.hex(), database._audit_key().hex())"
+    env = {k: v for k, v in __import__("os").environ.items() if k not in ("PULSE_JWT_SECRET", "PULSE_TOKEN_SALT", "PULSE_AUDIT_KEY")}
+    outs = [subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                           cwd=str(__import__("pathlib").Path(security.__file__).parent)).stdout.split() for _ in range(2)]
+    assert len(outs[0]) == 3 and all(len(x) == 64 for x in outs[0])
+    assert all(a != b for a, b in zip(outs[0], outs[1]))           # different in every process
+    src = open(security.__file__, encoding="utf-8").read()
+    assert "not-for-production" not in src and "demo-salt" not in src  # no constant secret left in the source
+    forged = security._b64(json.dumps({"alg": "HS256"}).encode())
+    assert security.decode_token(forged + ".e30." + security._b64(b"x" * 32)) is None
+
+
+def test_login_lockout_and_coalesced_audit(client):
+    user = "risk.officer.2"
+    with db._conn() as c:
+        c.execute("DELETE FROM login_attempts WHERE username = ?", (user,))
+    before = sum(1 for r in db.list_audit(500) if r["subject"] == user and r["event_type"] == "LOGIN_FAILED")
+    codes = [client.post("/api/auth/login", json={"username": user, "pin": "9999"}, raw=True).status_code for _ in range(5)]
+    assert codes == [401, 401, 401, 401, 423]
+    assert client.post("/api/auth/login", json={"username": user, "pin": "1234"}, raw=True).status_code == 423  # even the right PIN
+    rows = [r for r in db.list_audit(500) if r["subject"] == user]
+    failed = sum(1 for r in rows if r["event_type"] == "LOGIN_FAILED") - before
+    assert failed <= 1 and any(r["event_type"] == "LOGIN_LOCKED" for r in rows)   # coalesced, not 5 rows
+    assert client.post("/api/auth/login", json={"username": "risk.officer.1", "pin": "1234"}, raw=True).status_code == 200
+    with db._conn() as c:
+        c.execute("DELETE FROM login_attempts WHERE username = ?", (user,))
+    assert client.post("/api/auth/login", json={"username": user, "pin": "1234"}, raw=True).status_code == 200
+
+
+def test_checkpoint_labelled_as_stub(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "CHECKPOINT_PATH", tmp_path / "x.checkpoints.WORM-STUB.jsonl")
+    cp = client.post("/api/risk/audit/checkpoint", headers=H("risk.officer.1"), raw=True).json()
+    assert cp["storage"].startswith("STUB") and "Object Lock" in cp["storage"]
+    assert "WORM-STUB" in db.CHECKPOINT_PATH.name or "WORM-STUB" in cp["export"]

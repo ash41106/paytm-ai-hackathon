@@ -244,6 +244,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
           : <Badge tone="bad">Chain broken at row {audit.chain.broken_at_id}</Badge>)}>
         {auditErr && <ErrorBox error={`RBAC enforced by the API: ${auditErr}`} action={switchBtn} />}
         {!isRisk && !auditErr && locked(loadAudit, 'The audit trail')}
+        {audit && <AnchorBar />}
         {audit && (
           <div className="grid gap-5 xl:grid-cols-3">
             <div className="overflow-x-auto xl:col-span-2">
@@ -410,6 +411,24 @@ function NudgeOutcomes({ tick }: { tick: number }) {
     <div data-testid="nudge-outcomes" className="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-600" title={r.definition}>
       Proactive-offer nudges: {r.sent} scheduled · take-up {r.take_up_rate === null ? 'n/a' : `${(r.take_up_rate * 100).toFixed(0)}%`}
       {' '}· crunch precision {r.crunch_precision === null ? 'n/a (no judged outcomes yet)' : `${(r.crunch_precision * 100).toFixed(0)}% of ${r.judged} judged`}
+    </div>
+  )
+}
+
+function AnchorBar() {
+  const [msg, setMsg] = useState<string | null>(null)
+  const run = async (sign: boolean) => {
+    try {
+      if (sign) await api.auditCheckpoint()
+      const v = await api.auditVerify()
+      setMsg(`${v.anchored ? 'Anchored' : v.checkpoint ? 'NOT anchored' : 'No checkpoint yet'}${v.checkpoint ? ` to checkpoint at row ${v.checkpoint.rows} (${v.checkpoint.at.slice(0, 19)})` : ''} · ${v.storage}`)
+    } catch (e) { setMsg(e instanceof ApiError ? `${e.status}: ${e.message}` : String(e)) }
+  }
+  return (
+    <div data-testid="audit-anchor" className="mb-3 flex flex-wrap items-center gap-2 rounded-lg bg-canvas px-3 py-2 text-xs text-slate-600">
+      <button onClick={() => run(true)} className="rounded bg-navy px-2 py-1 font-semibold text-white">Sign checkpoint</button>
+      <button onClick={() => run(false)} className="rounded bg-white px-2 py-1 font-semibold text-navy ring-1 ring-slate-200">Verify anchor</button>
+      <span>{msg ?? 'HMAC-signed chain-head checkpoints → WORM-STUB file (production: S3 Object Lock, separate account).'}</span>
     </div>
   )
 }

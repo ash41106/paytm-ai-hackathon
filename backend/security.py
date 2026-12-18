@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import logging
+import secrets
 import hashlib
 import hmac
 import json
@@ -15,6 +17,19 @@ from fastapi import Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+_EPHEMERAL: dict[str, bytes] = {}
+
+
+def _ephemeral(name: str) -> bytes:
+    """Demo mode without the env var: a RANDOM per-process secret (never a constant from the source), with a warning.
+    Effect: tokens and pseudonymous ids do not survive a restart (the UI silently logs in again); set the env var to
+    keep them stable."""
+    if name not in _EPHEMERAL:
+        _EPHEMERAL[name] = secrets.token_bytes(32)
+        logging.getLogger("pulsecredit.security").warning("%s not set: using a random per-process secret (demo mode)", name)
+    return _EPHEMERAL[name]
+
+
 def _token_salt() -> bytes:
     """HMAC salt for pseudonymous ids. Fails closed in production (PULSE_ENV=production): the salt must come from a
     KMS/secret store via PULSE_TOKEN_SALT. The demo fallback is only allowed outside production."""
@@ -23,7 +38,7 @@ def _token_salt() -> bytes:
         return salt.encode()
     if os.environ.get("PULSE_ENV", "demo").lower() == "production":
         raise RuntimeError("PULSE_TOKEN_SALT must be set (from the KMS) when PULSE_ENV=production")
-    return b"pulsecredit-demo-salt"
+    return _ephemeral("PULSE_TOKEN_SALT")
 
 
 TOKEN_SALT = _token_salt()
@@ -78,7 +93,7 @@ def _jwt_secret() -> bytes:
         return s.encode()
     if os.environ.get("PULSE_ENV", "demo").lower() == "production":
         raise RuntimeError("PULSE_JWT_SECRET must be set when PULSE_ENV=production")
-    return b"pulsecredit-demo-jwt-secret-not-for-production"
+    return _ephemeral("PULSE_JWT_SECRET")
 
 
 JWT_SECRET = _jwt_secret()

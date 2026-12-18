@@ -151,6 +151,13 @@ def init_db() -> None:
             erased_at TEXT NOT NULL,
             note TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS login_attempts (
+            username TEXT PRIMARY KEY,
+            failures INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
+            last_audit_at TEXT,
+            unaudited INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -645,7 +652,11 @@ def retention_purge(now: datetime | None = None) -> dict[str, int]:
 
 
 # ---------------- audit checkpoints (WORM export stub) ----------------
-CHECKPOINT_PATH = Path(os.environ.get("PULSE_CHECKPOINT_PATH") or DB_PATH.with_suffix(".checkpoints.jsonl"))
+# STUB: a local append-only file stands in for WORM storage. Production: an external sink the app's DB credentials
+# cannot modify (S3 Object Lock in compliance mode, in a separate AWS account), written on a schedule.
+CHECKPOINT_PATH = Path(os.environ.get("PULSE_CHECKPOINT_PATH") or DB_PATH.with_suffix(".checkpoints.WORM-STUB.jsonl"))
+CHECKPOINT_STORAGE = ("STUB: local append-only file next to the DB (not tamper-proof against a host compromise). "
+                      "Production: S3 Object Lock (compliance mode) in a separate account.")
 
 
 def _audit_key() -> bytes:
@@ -654,14 +665,15 @@ def _audit_key() -> bytes:
         return k.encode()
     if os.environ.get("PULSE_ENV", "demo").lower() == "production":
         raise RuntimeError("PULSE_AUDIT_KEY must be set (KMS) in production")
-    return b"pulsecredit-demo-audit-key"
+    from security import _ephemeral  # random per-process key in demo mode (checkpoints then verify only in-process)
+    return _ephemeral("PULSE_AUDIT_KEY")
 
 
 def write_checkpoint() -> dict[str, Any]:
     """Sign the current chain head (rows, head hash) with HMAC and append it to an append-only file
     (stands in for S3 Object Lock / WORM storage)."""
     v = verify_chain()
-    body = {"rows": v["rows"], "head_hash": v.get("head_hash", GENESIS), "at": _now().isoformat()}
+    body = {"rows": v["rows"], "head_hash": v.get("head_hash", GENESIS), "at": _now().isoformat(), "storage": "WORM-STUB"}
     body["hmac"] = hmac.new(_audit_key(), json.dumps({k: body[k] for k in ("rows", "head_hash", "at")}, sort_keys=True).encode(),
                             hashlib.sha256).hexdigest()
     with open(CHECKPOINT_PATH, "a", encoding="utf-8") as f:
@@ -682,4 +694,50 @@ def verify_against_checkpoint() -> dict[str, Any]:
     with _conn() as c:
         r = c.execute("SELECT row_hash FROM audit_logs ORDER BY id ASC LIMIT 1 OFFSET ?", (max(cp["rows"] - 1, 0),)).fetchone()
     head_ok = (cp["rows"] == 0) or (r is not None and r["row_hash"] == cp["head_hash"])
-    return {**v, "checkpoint": cp, "checkpoint_signature_valid": sig_ok, "anchored": bool(v["valid"] and sig_ok and head_ok)}
+    return {**v, "checkpoint": cp, "checkpoint_signature_valid": sig_ok, "anchored": bool(v["valid"] and sig_ok and head_ok),
+            "storage": CHECKPOINT_STORAGE}
+
+
+# ---------------- login lockout ----------------
+LOCKOUT_FAILURES, LOCKOUT_MINUTES, FAILED_AUDIT_EVERY_S = 5, 15, 60
+
+
+def login_locked_until(username: str) -> str | None:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT locked_until FROM login_attempts WHERE username = ?", (username,)).fetchone()
+    if r and r["locked_until"] and datetime.fromisoformat(r["locked_until"]) > _now():
+        return r["locked_until"]
+    return None
+
+
+def login_failed(username: str) -> dict[str, Any]:
+    """Count a failure; lock after 5 for 15 minutes. LOGIN_FAILED audit rows are coalesced (<= 1 per user per minute,
+    carrying the count), so a brute-force run cannot flood the audit log."""
+    now = _now()
+    audit = None
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM login_attempts WHERE username = ?", (username,)).fetchone()
+        fails = (r["failures"] if r else 0) + 1
+        unaud = (r["unaudited"] if r else 0) + 1
+        last = datetime.fromisoformat(r["last_audit_at"]) if r and r["last_audit_at"] else None
+        locked = None
+        if fails >= LOCKOUT_FAILURES:
+            locked = (now + timedelta(minutes=LOCKOUT_MINUTES)).isoformat()
+            fails = 0
+            audit = ("LOGIN_LOCKED", {"failures": LOCKOUT_FAILURES, "locked_until": locked, "coalesced_failures": unaud})
+        elif last is None or (now - last).total_seconds() >= FAILED_AUDIT_EVERY_S:
+            audit = ("LOGIN_FAILED", {"coalesced_failures": unaud})
+        if audit:
+            last_s, unaud = now.isoformat(), 0
+        else:
+            last_s = r["last_audit_at"] if r else None
+        c.execute("INSERT OR REPLACE INTO login_attempts (username, failures, locked_until, last_audit_at, unaudited) "
+                  "VALUES (?,?,?,?,?)", (username, fails, locked or (r["locked_until"] if r else None), last_s, unaud))
+    if audit:
+        append_audit(audit[0], username, decision="DENY", details=audit[1])
+    return {"locked_until": locked}
+
+
+def login_succeeded(username: str) -> None:
+    with _lock, _conn() as c:
+        c.execute("UPDATE login_attempts SET failures = 0, locked_until = NULL WHERE username = ?", (username,))

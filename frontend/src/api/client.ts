@@ -52,12 +52,17 @@ function actor(path: string, body: unknown, as?: string): string {
 }
 
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, as?: string): Promise<T> {
-  const token = await tokenFor(actor(path, body, as))
-  const res = await fetch(path, {
+  const who = actor(path, body, as)
+  const send = async () => fetch(path, {
     method,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await tokenFor(who)}` },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  let res = await send()
+  if (res.status === 401 && tokens.has(who)) {  // the server restarted with a new per-process key: log in again once
+    tokens.delete(who)
+    res = await send()
+  }
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const d = (data as { detail?: unknown }).detail
@@ -112,6 +117,8 @@ export const api = {
   reviewQueue: () => request<ReviewQueue>('GET', '/api/risk/review-queue'),
   resolveReview: (id: number, outcome: 'CLEAR' | 'DECLINE', note: string) =>
     request<{ case_id: number; outcome: string }>('POST', `/api/risk/review-queue/${id}/resolve`, { outcome, note }),
+  auditCheckpoint: () => request<{ rows: number; head_hash: string; storage: string }>('POST', '/api/risk/audit/checkpoint'),
+  auditVerify: () => request<{ valid: boolean; anchored: boolean; storage: string; checkpoint: { rows: number; at: string } | null }>('GET', '/api/risk/audit/verify'),
   auditLogs: () => request<AuditResponse>('GET', '/api/risk/audit-logs?limit=60'),
 }
 
