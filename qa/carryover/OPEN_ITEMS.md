@@ -14,3 +14,8 @@
 - Expected loss shows 0 while the out-of-sample check misses: add a slow-period stress to the bootstrap.
 - KFS worst-case APR is lower than expected: lead with total payable and explain why.
 - Headline card and slider price different lenders: let the slider pick the lender.
+
+## From F4 round 4 (passed at 92)
+- Tie the review resolver to a logged-in identity (F7) and add a second-reviewer rule above Rs 1 lakh.
+- Report review outcomes (referral rate, % cleared, time to resolve).
+- Add a demo persona or toggle that triggers a review, to show the under-review card.
