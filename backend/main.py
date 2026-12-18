@@ -18,7 +18,7 @@ import unit_economics
 from data_generator import PERSONAS, daily_settlements
 from feature_engine import compute_features, forecast_14d
 from fraud_graph import analyze_fraud
-from scorecard_ml import apr_for, counterfactuals, get_scorecard, limit_for
+from scorecard_ml import apr_for, counterfactuals, decide, get_scorecard
 from security import (RateLimitMiddleware, SecurityHeadersMiddleware, get_role, mask_upi, masked_profile,
                       require_consent, require_role)
 
@@ -88,27 +88,22 @@ class EconomicsRequest(Strict):
 
 
 # ---------------- core pipeline ----------------
+def underwrite_profile(feats: dict, fraud: dict) -> dict:
+    """Score + policy decision for any feature/fraud profile (pure; used by the API and the tests)."""
+    res = get_scorecard().evaluate(feats, fraud)
+    d = decide(feats, fraud, res["score"])
+    return {"features": feats, "fraud": fraud, "score": res, "limit": d["limit"], "apr": d["apr"],
+            "decision": d["decision"], "rejection": d["rejection"]}
+
+
 def _underwrite(mid: str) -> dict:
-    feats = compute_features(mid)
-    fraud = analyze_fraud(mid)
-    sc = get_scorecard()
-    res = sc.evaluate(feats, fraud)
-    score = res["score"]
-    limit = limit_for(score, feats["monthly_gmv"], fraud["is_fraud_flagged"])
-    apr = apr_for(score)
-    if fraud["is_fraud_flagged"]:
-        decision = "REJECTED_FRAUD"
-    elif limit > 0:
-        decision = "APPROVED_FLEX_EDI" if feats["cashflow_volatility_index"] > 0.6 else "AUTO_APPROVED"
-    else:
-        decision = "DECLINED_SCORE"
-    return {"features": feats, "fraud": fraud, "score": res, "limit": limit, "apr": apr, "decision": decision}
+    return underwrite_profile(compute_features(mid), analyze_fraud(mid))
 
 
 def _flex(mid: str, uw: dict, flex_pct: float = 8.0, principal: Optional[float] = None, apr: Optional[float] = None,
           tenure: int = 90, floor: float = 150, cap: float = 2000) -> dict:
     p = principal or (uw["limit"] if uw["limit"] > 0 else 50000)
-    sim = flex_edi_engine.simulate(list(daily_settlements(mid).values), p, apr or uw["apr"], tenure, flex_pct, floor, cap)
+    sim = flex_edi_engine.simulate(list(daily_settlements(mid).values), p, apr or uw["apr"] or apr_for(uw["score"]["score"]), tenure, flex_pct, floor, cap)
     sim["hypothetical"] = uw["limit"] == 0 and principal is None
     return sim
 
@@ -142,27 +137,24 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
     uw = _underwrite(merchant_id)
     persona = PERSONAS[merchant_id]
     feats, fraud, sr = uw["features"], uw["fraud"], uw["score"]
-    cfs = counterfactuals(get_scorecard(), feats, fraud, sr["score"], uw["limit"])
-    offers = kfs_engine.offer_menu(sr["score"], uw["limit"], uw["apr"], feats["cashflow_volatility_index"], fraud["is_fraud_flagged"])
+    cfs = counterfactuals(get_scorecard(), feats, fraud, sr["score"], uw["limit"], uw["decision"])
+    offers = kfs_engine.offer_menu(sr["score"], uw["limit"], apr_for(sr["score"]), feats["cashflow_volatility_index"],
+                                   fraud["is_fraud_flagged"], decline_title=(uw["rejection"] or {}).get("title"))
     reasons_txt = [r["text"] for r in sr["reason_codes"]]
-    did = db.append_audit("UNDERWRITING_DECISION", mask_upi(persona["upi"]), model_version=sr["model_version"],
-                          score=sr["score"], decision=uw["decision"], reason_codes=reasons_txt[:6],
-                          consent_hash=consent["consent_hash"],
-                          details={"limit_inr": uw["limit"], "apr_pct": uw["apr"], "pd": sr["probability_of_default"]})
-    if fraud["is_fraud_flagged"]:
-        db.append_audit("FRAUD_FLAG", mask_upi(persona["upi"]), model_version="fraud-graph-scc-v1.1",
-                        score=int(fraud["circular_fraud_score"]), decision="BLOCK", reason_codes=fraud["evidence"],
-                        consent_hash=consent["consent_hash"], details={"loops": fraud["cycle_count"]})
+    subject = mask_upi(persona["upi"])
+    # dedupe: a refresh of the same decision within 60 s reuses the logged row instead of spamming the chain
+    did = db.recent_decision("UNDERWRITING_DECISION", subject, sr["score"], uw["decision"], within_s=60)
+    if did is None:
+        did = db.append_audit("UNDERWRITING_DECISION", subject, model_version=sr["model_version"],
+                              score=sr["score"], decision=uw["decision"], reason_codes=reasons_txt,
+                              consent_hash=consent["consent_hash"],
+                              details={"limit_inr": uw["limit"], "apr_pct": uw["apr"], "pd": sr["probability_of_default"]})
+        if fraud["is_fraud_flagged"]:
+            db.append_audit("FRAUD_FLAG", subject, model_version="fraud-graph-scc-v1.1",
+                            score=int(fraud["circular_fraud_score"]), decision="BLOCK", reason_codes=fraud["evidence"],
+                            consent_hash=consent["consent_hash"], details={"loops": fraud["cycle_count"]})
     fraud_public = {k: v for k, v in fraud.items() if k != "graph"}
-    rejection = None
-    if uw["decision"] == "REJECTED_FRAUD":
-        rejection = {
-            "title": "Application not approved: circular-trading risk",
-            "summary": (f"{fraud['reciprocity_ratio'] * 100:.0f}% of your 90-day UPI volume comes from accounts that you pay back "
-                        f"within 24 hours, in round amounts. This does not reflect genuine sales, so lenders cannot extend credit on it."),
-            "evidence": fraud["evidence"],
-            "appeal": "You can reapply after 90 days of organic customer collections. Grievance: lending.gro@paytm.example",
-        }
+    rejection = uw["rejection"]
     return {
         "decision_id": did,
         "merchant": masked_profile(persona) if role == "RISK_OFFICER" else {**persona, "pan": masked_profile(persona)["pan"]},
@@ -191,7 +183,7 @@ def flex_simulate(body: FlexSimRequest):
 
 def _kfs_for(merchant_id: str, lender_id: str, flex_pct: float, decision_id: str) -> dict:
     uw = _underwrite(merchant_id)
-    offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], uw["apr"],
+    offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                    uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"])
     offer = next(o for o in offers if o["lender_id"] == lender_id)
     if not offer["eligible"]:

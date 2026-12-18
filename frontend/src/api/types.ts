@@ -37,10 +37,14 @@ export interface Features {
   unique_payers: number
   active_days: number
   active_days_ratio: number
-  repeat_customer_ratio: number
+  /** share of transactions made by payers who paid 2+ times (model input) */
+  repeat_sales_share: number
+  /** share of distinct payers who came back at least once */
+  repeat_customer_share: number
   avg_ticket_size: number
   ticket_cv: number
-  peak_hour_consistency: number
+  /** week-to-week overlap of the hour-of-day sales pattern (0-1) */
+  trading_hours_consistency: number
   weekend_vs_weekday_ratio: number
   cashflow_volatility_index: number
 }
@@ -81,6 +85,9 @@ export interface Counterfactual {
   new_score: number
   limit_delta_inr: number
   apr_delta_pct: number
+  horizon_days: number
+  reaches_cutoff: boolean
+  multi_step: boolean
   text: string
 }
 
@@ -152,6 +159,7 @@ export interface FlexSim {
 }
 
 export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'REJECTED_FRAUD' | 'DECLINED_SCORE'
+  | 'DECLINED_THIN_FILE' | 'DECLINED_LOW_GMV'
 
 export interface Analysis {
   decision_id: string
@@ -162,7 +170,8 @@ export interface Analysis {
   scorecard: Scorecard
   decision: Decision
   approved_limit: number
-  base_apr_pct: number
+  /** null unless approved */
+  base_apr_pct: number | null
   rejection: { title: string; summary: string; evidence: string[]; appeal: string } | null
   counterfactuals: Counterfactual[]
   offers: Offer[]

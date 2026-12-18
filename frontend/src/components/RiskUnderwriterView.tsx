@@ -78,7 +78,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
         <Kpi label="PulseCredit Score" value={a.scorecard.score} sub={`PD ${(a.scorecard.probability_of_default * 100).toFixed(2)}% · AUC ${a.scorecard.train_auc}`}
           tone={a.scorecard.score >= 700 ? 'ok' : a.scorecard.score >= 600 ? 'warn' : 'bad'} />
-        <Kpi label="Approved Limit" value={a.approved_limit ? inr(a.approved_limit) : 'Blocked'} sub={`Base APR ${a.base_apr_pct}%`} tone={a.approved_limit ? 'navy' : 'bad'} />
+        <Kpi label="Approved Limit" value={a.approved_limit ? inr(a.approved_limit) : 'Blocked'} sub={a.base_apr_pct != null ? `Base APR ${a.base_apr_pct}%` : a.decision} tone={a.approved_limit ? 'navy' : 'bad'} />
         <Kpi label="Circular-Fraud Score" value={`${a.fraud.circular_fraud_score}`} sub={`${a.fraud.cycle_count} loops · ${a.fraud.scc_count} SCCs`}
           tone={a.fraud.is_fraud_flagged ? 'bad' : 'ok'} />
         <Kpi label="14-Day Crunch" value={fc.crunch_detected ? inr(fc.crunch_gap_inr) : 'None'} sub={fc.crunch_detected ? `in ${fc.crunch_in_days} days` : 'stable outlook'}

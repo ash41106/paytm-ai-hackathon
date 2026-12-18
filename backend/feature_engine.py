@@ -11,48 +11,87 @@ import pandas as pd
 from data_generator import PERSONAS, DAYS, END_DATE, get_transactions, daily_settlements
 
 
+def _safe_ratio(num: float, den: float, default: float) -> float:
+    """num/den that never returns NaN or inf (a zero, NaN or inf denominator gives `default`)."""
+    if not np.isfinite(num) or not np.isfinite(den) or den == 0:
+        return float(default)
+    r = num / den
+    return float(r) if np.isfinite(r) else float(default)
+
+
+# Worst-case value used for a volatility/CV that cannot be measured (fewer than 2 points or zero mean).
+MAX_VOLATILITY = 3.0
+
+
+def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAYS) -> dict[str, float]:
+    """Cash-flow features from a merchant's inflow transactions (columns ts, payer, amount) and daily settlements.
+
+    Every ratio is guarded, so the output never contains NaN or inf, even for zero or one transaction.
+    """
+    amounts = inflow["amount"].astype(float) if len(inflow) else pd.Series(dtype=float)
+    total = float(amounts.sum()) if len(amounts) else 0.0
+    n = int(len(inflow))
+    daily_vals = pd.Series(np.nan_to_num(np.asarray(daily.values, dtype=float), nan=0.0, posinf=0.0, neginf=0.0),
+                           index=pd.to_datetime(daily.index))
+    active_days = int((daily_vals > 0).sum())
+
+    payer_counts = inflow["payer"].value_counts() if n else pd.Series(dtype=int)
+    repeat_payers = payer_counts[payer_counts >= 2].index
+    # share of transactions made by payers who paid 2+ times (drives the model)
+    repeat_sales_share = _safe_ratio(float(inflow["payer"].isin(repeat_payers).sum()) if n else 0.0, n, 0.0)
+    # share of distinct customers who came back at least once (shown for context)
+    repeat_customer_share = _safe_ratio(float(len(repeat_payers)), float(payer_counts.size), 0.0)
+
+    avg_ticket = _safe_ratio(total, n, 0.0)
+    ticket_cv = _safe_ratio(float(amounts.std()) if n >= 2 else 0.0, avg_ticket, 0.0) if n >= 2 else 0.0
+
+    # Week-to-week trading-hours consistency: overlap (histogram intersection) of each week's
+    # hour-of-day sales pattern with the merchant's own 90-day pattern, averaged over weeks with >= 5 sales.
+    trading_hours_consistency = 0.0
+    if n:
+        hrs = inflow["ts"].dt.hour
+        week = (inflow["ts"] - inflow["ts"].min()).dt.days // 7
+        overall = hrs.value_counts().reindex(range(24), fill_value=0).astype(float)
+        overall /= overall.sum()
+        overlaps = []
+        for _, h in hrs.groupby(week):
+            if len(h) < 5:
+                continue
+            dist = h.value_counts().reindex(range(24), fill_value=0).astype(float)
+            overlaps.append(float(np.minimum(dist / dist.sum(), overall).sum()))
+        trading_hours_consistency = float(np.mean(overlaps)) if overlaps else 0.0
+
+    is_we = daily_vals.index.day_of_week >= 5
+    weekday_mean = float(daily_vals[~is_we].mean()) if (~is_we).any() else 0.0
+    weekend_mean = float(daily_vals[is_we].mean()) if is_we.any() else 0.0
+    weekend_vs_weekday_ratio = _safe_ratio(weekend_mean, weekday_mean, 1.0)
+
+    dmean = float(daily_vals.mean()) if len(daily_vals) else 0.0
+    dstd = float(daily_vals.std()) if len(daily_vals) >= 2 else float("nan")
+    cashflow_volatility_index = min(MAX_VOLATILITY, _safe_ratio(dstd, dmean, MAX_VOLATILITY))
+
+    return {
+        "monthly_gmv": round(total / days * 30, 2),
+        "gmv_90d": round(total, 2),
+        "txn_count_90d": n,
+        "unique_payers": int(payer_counts.size),
+        "active_days": active_days,
+        "active_days_ratio": round(active_days / days, 4),
+        "repeat_sales_share": round(repeat_sales_share, 4),
+        "repeat_customer_share": round(repeat_customer_share, 4),
+        "avg_ticket_size": round(avg_ticket, 2),
+        "ticket_cv": round(ticket_cv, 4),
+        "trading_hours_consistency": round(trading_hours_consistency, 4),
+        "weekend_vs_weekday_ratio": round(weekend_vs_weekday_ratio, 4),
+        "cashflow_volatility_index": round(cashflow_volatility_index, 4),
+    }
+
+
 @lru_cache(maxsize=8)
 def compute_features(persona_id: str) -> dict[str, float]:
     df = get_transactions(persona_id)
     upi = PERSONAS[persona_id]["upi"]
-    inflow = df[df["payee"] == upi]
-    daily = daily_settlements(persona_id)
-
-    total = float(inflow["amount"].sum())
-    monthly_gmv = total / DAYS * 30
-    active_days_ratio = float((daily > 0).sum() / DAYS)
-
-    payer_counts = inflow["payer"].value_counts()
-    repeat_payers = payer_counts[payer_counts >= 2].index
-    repeat_customer_ratio = float(inflow["payer"].isin(repeat_payers).mean())
-
-    avg_ticket = float(inflow["amount"].mean())
-    ticket_cv = float(inflow["amount"].std() / avg_ticket)
-
-    hours = inflow["ts"].dt.hour.value_counts()
-    peak_hour_consistency = float(hours.nlargest(6).sum() / hours.sum())
-
-    dser = pd.Series(daily.values, index=pd.to_datetime(daily.index))
-    is_we = dser.index.weekday >= 5
-    weekday_mean = float(dser[~is_we].mean()) or 1.0
-    weekend_vs_weekday_ratio = float(dser[is_we].mean() / weekday_mean)
-
-    cashflow_volatility_index = float(dser.std() / dser.mean())
-
-    return {
-        "monthly_gmv": round(monthly_gmv, 2),
-        "gmv_90d": round(total, 2),
-        "txn_count_90d": int(len(inflow)),
-        "unique_payers": int(payer_counts.size),
-        "active_days": int((daily > 0).sum()),
-        "active_days_ratio": round(active_days_ratio, 4),
-        "repeat_customer_ratio": round(repeat_customer_ratio, 4),
-        "avg_ticket_size": round(avg_ticket, 2),
-        "ticket_cv": round(ticket_cv, 4),
-        "peak_hour_consistency": round(peak_hour_consistency, 4),
-        "weekend_vs_weekday_ratio": round(weekend_vs_weekday_ratio, 4),
-        "cashflow_volatility_index": round(cashflow_volatility_index, 4),
-    }
+    return features_from_inflow(df[df["payee"] == upi], daily_settlements(persona_id))
 
 
 @lru_cache(maxsize=8)
@@ -65,9 +104,9 @@ def forecast_14d(persona_id: str) -> dict[str, Any]:
     daily = daily_settlements(persona_id)
     s = pd.Series(daily.values, index=pd.to_datetime(daily.index))
     overall = s.mean() or 1.0
-    dow_factor = (s.groupby(s.index.weekday).mean() / overall).reindex(range(7), fill_value=1.0)
+    dow_factor = (s.groupby(s.index.day_of_week).mean() / overall).reindex(range(7), fill_value=1.0)
     dow_factor = dow_factor.replace(0, 1.0)
-    deseason = s / s.index.weekday.map(dow_factor).values
+    deseason = s / s.index.day_of_week.map(dow_factor).values
 
     alpha, beta = 0.25, 0.05  # Holt's linear (level + damped trend)
     level, trend = float(deseason.iloc[:7].mean()), 0.0

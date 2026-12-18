@@ -12,7 +12,8 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
 }) {
   const a = analysis
   const f = a.features
-  const rejected = a.decision === 'REJECTED_FRAUD' || a.decision === 'DECLINED_SCORE'
+  const rejected = a.decision !== 'AUTO_APPROVED' && a.decision !== 'APPROVED_FLEX_EDI'
+  const fraudReject = a.decision === 'REJECTED_FRAUD'
   const [flexPct, setFlexPct] = useState(8)
   const [sim, setSim] = useState<FlexSim>(a.flex_edi)
   const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
@@ -44,8 +45,9 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
         <Kpi label="90-Day UPI GMV" value={inrShort(f.gmv_90d)} sub={`${f.txn_count_90d.toLocaleString('en-IN')} Soundbox txns`} />
         <Kpi label="Monthly GMV" value={inrShort(f.monthly_gmv)} sub={`Avg ticket ${inr(f.avg_ticket_size)}`} />
-        <Kpi label="Repeat Customers" value={pct(f.repeat_customer_ratio)} sub={`${f.unique_payers} unique payers`}
-          tone={f.repeat_customer_ratio > 0.5 ? 'ok' : 'warn'} />
+        <Kpi label="Sales from Repeat Customers" value={pct(f.repeat_sales_share)}
+          sub={`${pct(f.repeat_customer_share)} of ${f.unique_payers} payers came back`}
+          tone={f.repeat_sales_share > 0.5 ? 'ok' : 'warn'} />
         <Kpi label="Active Days" value={`${f.active_days}/90`} sub={`Volatility index ${f.cashflow_volatility_index.toFixed(2)}`}
           tone={f.cashflow_volatility_index > 0.6 ? 'warn' : 'ok'} />
         <div className="card flex flex-col items-center justify-center px-2 py-2">
@@ -103,8 +105,15 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
             </div>
           )}
 
-          <Card title={rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
-            {a.counterfactuals.length === 0 && <div className="text-sm text-slate-500">You are already at the best band for your current GMV.</div>}
+          <Card title={fraudReject ? 'Path to a fresh review' : rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
+            {a.counterfactuals.length === 0 && (
+              <div className="text-sm text-slate-500">
+                {rejected ? (a.rejection?.appeal ?? 'We re-check your Soundbox cash flow every day.') : 'No single step would raise your score or limit meaningfully right now.'}
+              </div>
+            )}
+            {a.counterfactuals.some((c) => c.multi_step) && (
+              <div className="mb-2 text-xs font-medium text-amber-700">Several steps are needed together to reach the {600} cut-off.</div>
+            )}
             <ol className="space-y-3">
               {a.counterfactuals.map((c, i) => (
                 <li key={c.feature} className="flex gap-3">
@@ -113,6 +122,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
                     <div className="text-slate-700">{c.action}</div>
                     <div className="mt-1 flex flex-wrap gap-1.5">
                       <Badge tone="cyan">+{c.score_delta} pts → {c.new_score}</Badge>
+                      <Badge tone="slate">{c.horizon_days} days</Badge>
                       {c.limit_delta_inr > 0 && <Badge tone="ok">+{inr(c.limit_delta_inr)} limit</Badge>}
                       {c.apr_delta_pct < 0 && <Badge tone="ok">{c.apr_delta_pct.toFixed(1)}% APR</Badge>}
                     </div>
@@ -125,12 +135,16 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
           <Card title="Why this score" icon={<Sparkles className="h-4 w-4 text-cyan" />}
             right={<span className="text-[11px] text-slate-400">Base {a.scorecard.base_score}</span>}>
             <ul className="space-y-1.5 text-sm">
-              {a.scorecard.reason_codes.slice(0, 6).map((r) => (
+              {a.scorecard.reason_codes.map((r) => (
                 <li key={r.feature} className="flex justify-between gap-3">
-                  <span className="text-slate-600">{r.label}</span>
+                  <span className={r.value === null ? 'italic text-slate-400' : 'text-slate-600'}>{r.label}</span>
                   <span className={`num font-semibold ${r.points >= 0 ? 'text-ok' : 'text-bad'}`}>{r.points > 0 ? '+' : ''}{r.points}</span>
                 </li>
               ))}
+              <li className="flex justify-between gap-3 border-t border-slate-200 pt-1.5 font-semibold text-navy">
+                <span>Base {a.scorecard.base_score} + factors = score</span>
+                <span className="num">{a.scorecard.score}</span>
+              </li>
             </ul>
           </Card>
         </div>
@@ -190,7 +204,7 @@ function RejectionCard({ a }: { a: Analysis }) {
   return (
     <div className="card border-bad/40 p-6">
       <div className="flex items-center gap-2 text-sm font-semibold text-bad"><Ban className="h-5 w-5" /> {r?.title ?? 'Not eligible right now'}</div>
-      <p className="mt-2 text-sm text-slate-700">{r?.summary ?? `Your score ${a.scorecard.score} is below the 600 cut-off.`}</p>
+      <p className="mt-2 text-sm text-slate-700">{r?.summary ?? 'No credit line is available right now.'}</p>
       {r && (
         <ul className="mt-3 space-y-1.5">
           {r.evidence.map((e) => (
@@ -198,11 +212,13 @@ function RejectionCard({ a }: { a: Analysis }) {
           ))}
         </ul>
       )}
-      <div className="mt-4 grid grid-cols-3 gap-3">
-        <Mini label="Fraud score" value={`${a.fraud.circular_fraud_score}/100`} />
-        <Mini label="Reciprocity" value={pct(a.fraud.reciprocity_ratio)} />
-        <Mini label="Closed loops" value={String(a.fraud.cycle_count)} />
-      </div>
+      {a.decision === 'REJECTED_FRAUD' && (
+        <div className="mt-4 grid grid-cols-3 gap-3">
+          <Mini label="Fraud score" value={`${a.fraud.circular_fraud_score}/100`} />
+          <Mini label="Reciprocity" value={pct(a.fraud.reciprocity_ratio)} />
+          <Mini label="Closed loops" value={String(a.fraud.cycle_count)} />
+        </div>
+      )}
       {r && <p className="mt-4 text-xs text-slate-500">{r.appeal}</p>}
     </div>
   )

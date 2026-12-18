@@ -29,7 +29,8 @@ LENDERS: list[dict[str, Any]] = [
 DEFAULT_TENURE = 90
 
 
-def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool) -> list[dict[str, Any]]:
+def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool,
+               decline_title: str | None = None) -> list[dict[str, Any]]:
     seasonal = volatility > 0.6
     out = []
     for L in LENDERS:
@@ -46,7 +47,9 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
             "processing_fee_pct": L["fee_pct"], "processing_fee_inr": fee, "total_interest_inr": interest,
             "tenure_days": DEFAULT_TENURE, "disbursal_tat": L["disbursal"],
             "ineligible_reason": None if eligible else (
-                "Circular-trading risk flag" if fraud_flagged else f"Score {score} below lender cut-off {min_score}"),
+                "Circular-trading risk flag" if fraud_flagged
+                else f"Score {score} below lender cut-off {min_score}" if score < min_score
+                else (decline_title or "No limit available")),
         })
     # neutral display: sorted by APR, with no paid ranking (RBI DLD 2025, para on LSP neutrality)
     return sorted(out, key=lambda o: (not o["eligible"], o["apr_pct"]))

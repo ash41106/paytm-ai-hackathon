@@ -150,6 +150,16 @@ def append_audit(event_type: str, subject: str, *, model_version: str | None = N
     return decision_id
 
 
+def recent_decision(event_type: str, subject: str, score: int | None, decision: str | None,
+                    within_s: float = 60) -> str | None:
+    """decision_id of an identical event (same subject, score, decision) logged in the last `within_s` seconds."""
+    since = (_now() - timedelta(seconds=within_s)).isoformat()
+    with _conn() as c:
+        r = c.execute("SELECT decision_id FROM audit_logs WHERE event_type=? AND subject=? AND score IS ? AND decision IS ?"
+                      " AND created_at >= ? ORDER BY id DESC LIMIT 1", (event_type, subject, score, decision, since)).fetchone()
+    return r["decision_id"] if r else None
+
+
 def verify_chain() -> dict[str, Any]:
     with _conn() as c:
         rows = c.execute("SELECT * FROM audit_logs ORDER BY id ASC").fetchall()
