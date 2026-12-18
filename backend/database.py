@@ -510,3 +510,14 @@ def nudge_report(limit: int = 100) -> dict[str, Any]:
             "judged": len(judged),
             "definition": "take-up = accepted a KFS within 14 days of the nudge; precision = share of judged nudges whose "
                           "predicted crunch actually happened (balance went below zero)."}
+
+
+def last_bridge(merchant_id: str) -> str | None:
+    """Date of the merchant's latest non-cancelled Bridge sanction (bridge frequency limit)."""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT payload, created_at FROM merchant_sanctions WHERE merchant_id = ? AND status != 'CANCELLED' "
+                         "ORDER BY created_at DESC", (merchant_id,)).fetchall()
+    for r in rows:
+        if json.loads(r["payload"]).get("product") == "bridge":
+            return r["created_at"]
+    return None

@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
+from data_generator import today as dg_today
 
 import checkout_engine as ce
 import database as db
@@ -112,7 +113,7 @@ def test_accept_creates_loan_and_audit(arjun):
     assert r.status_code == 200, r.text
     j = r.json()
     assert j["status"] == "SANCTIONED" and j["loan_id"].startswith("CHK-")
-    assert j["cooling_off_ends"] == (date.today() + timedelta(days=3)).isoformat()
+    assert j["cooling_off_ends"] == (dg_today() + timedelta(days=3)).isoformat()
     loans = db.open_consumer_loans(U)
     assert [l["loan_id"] for l in loans] == [j["loan_id"]]
     row = next(l for l in db.list_audit(20) if l["event_type"] == "CHECKOUT_CREDIT_SANCTIONED")

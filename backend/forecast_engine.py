@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from data_generator import END_DATE, PERSONAS, daily_settlements, get_transactions
+from data_generator import END_DATE, PERSONAS, daily_settlements, get_transactions, today as app_today
 
 MIN_HISTORY_DAYS = 30
 HORIZON = 14
@@ -42,7 +42,8 @@ NUDGE_CAP_DAYS = 14          # at most one nudge per merchant per 14 days
 QUIET_START, QUIET_END = 21, 9   # no nudges 21:00-09:00 IST; send at 10:00
 OFFER_STEP = 1000
 SEND_HOUR = 10               # nudges go out at 10:00 IST (outside quiet hours)
-BRIDGE_AFTER_DAYS = 7        # suggested free early repayment: a week after the crunch low point
+BRIDGE_AFTER_DAYS = 7
+BRIDGE_MIN_GAP_DAYS = 90     # at most one fee-free bridge per merchant per 90 days        # suggested free early repayment: a week after the crunch low point
 
 
 def _holt_dow(s: pd.Series, horizon: int) -> list[float]:
@@ -206,7 +207,8 @@ def forecast_14d(persona_id: str) -> dict[str, Any]:
 
 def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, has_active_sanction: bool,
                nudge_consent: bool, last_nudge_at: str | None, now_ist_hour: int, today: date | None = None,
-               repay_days_fn=None, apr_pct: float | None = None, fit_fn=None) -> dict[str, Any]:
+               repay_days_fn=None, apr_pct: float | None = None, fit_fn=None,
+               last_bridge_at: str | None = None, window_repaid_fn=None) -> dict[str, Any]:
     """Right-sized, right-timed BRIDGE offer and its delivery plan, with every suppression reason.
 
     Bridge product: principal = the expected gap rounded UP to ₹1,000 (the slow-sales gap is only an upper option),
@@ -214,7 +216,7 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
     the lender's simple rate and early repayment costs only the interest for the days used.
     `fit_fn(amount) -> {"lender_id", "lender_name", "apr_pct"} | None` returns the cheapest compliant lender
     (rate <= the all-in cap); if none, the offer is WITHHELD (show_offer false, NO_COMPLIANT_PRICING)."""
-    today = today or (END_DATE + timedelta(days=1))
+    today = today or app_today()
     reasons = []
     if not fc.get("crunch_detected"):
         reasons.append("NO_CRUNCH")
@@ -224,15 +226,18 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
         reasons.append("ACTIVE_LOAN")
     if fc.get("crunch_detected") and (fc.get("crunch_in_days") or 0) < MIN_LEAD_DAYS:
         reasons.append("TOO_SOON_TO_FUND")
+    if last_bridge_at and (today - date.fromisoformat(last_bridge_at[:10])).days < BRIDGE_MIN_GAP_DAYS:
+        reasons.append("BRIDGE_FREQUENCY_LIMIT")  # at most one fee-free bridge per 90 days
     amount = upper = 0
 
-    def size(g: float) -> int:  # round UP to ₹1,000, never above the limit; never inflated for pricing
-        return int(min(limit, max(OFFER_STEP, np.ceil(g / OFFER_STEP) * OFFER_STEP)))
+    def size(g: float) -> int:  # round UP to ₹1,000, never above the limit; never inflated for pricing; 0 stays 0
+        return int(min(limit, np.ceil(max(0.0, g) / OFFER_STEP) * OFFER_STEP))
     if fc.get("crunch_detected") and limit > 0:
-        amount = size(fc.get("gap_point_inr") or fc["crunch_gap_inr"])   # default: the EXPECTED gap
+        # both are monotone non-increasing in opening cash; no fallback from one to the other
+        amount = size(fc.get("gap_point_inr", fc["crunch_gap_inr"]))     # default: the EXPECTED gap (may be 0)
         upper = max(amount, size(fc["crunch_gap_inr"]))                   # option: the slow-sales (P20) gap
     offer = None
-    if amount:
+    if upper:
         window_end = date.fromisoformat(fc.get("crunch_end") or fc["crunch_start"]) + timedelta(days=BRIDGE_AFTER_DAYS)
         window_days = max(1, (window_end - today).days)
         fit = fit_fn(amount) if fit_fn else None
@@ -240,6 +245,9 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
             reasons.append("NO_COMPLIANT_PRICING")   # withheld: no lender can price the bridge within the cap
         else:
             apr = fit["apr_pct"]
+            base_amt = amount or upper   # expected need 0: only the slow-sales option is offered
+            exp_days = int(repay_days_fn(base_amt, flex_pct)) if repay_days_fn else None
+            repaid_win = round(min(base_amt, window_repaid_fn(window_days, flex_pct)), 2) if window_repaid_fn else None
             interest = round(amount * apr / 100 * window_days / 365, 2)
             interest_up = round(upper * apr / 100 * window_days / 365, 2)
             offer = {
@@ -249,11 +257,18 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
                 "tenure_days": window_days, "repay_by": window_end.isoformat(),
                 "interest_if_held_to_end_inr": interest, "total_if_held_to_end_inr": round(amount + interest, 2),
                 "upper_interest_if_held_to_end_inr": interest_up,
+                "default_option": "expected" if amount else "slow_only",
+                "expected_repaid_in_window_inr": repaid_win, "expected_total_days_if_not_prepaid": exp_days,
+                "rolls_into_flex_inr": round(max(0.0, base_amt - (repaid_win or 0)), 2) if repaid_win is not None else None,
                 "product": "Bridge working-capital loan: no processing fee, interest only for the days used",
-                "headline": f"Bridge ₹{amount:,} for the crunch"
-                            + (f" (up to ₹{upper:,} if sales stay slow)" if upper > amount else "")
-                            + f": repay by {window_end.isoformat()} ({window_days} days), ₹{interest:,.0f} interest "
-                              f"if you use it all {window_days} days, no fee. Repay early free.",
+                "fee_note": "Processing fee waived by the lender for crunch bridges (simulated lender terms); "
+                            f"at most one bridge per {BRIDGE_MIN_GAP_DAYS} days.",
+                "headline": ((f"Bridge ₹{amount:,} for the crunch" + (f" (up to ₹{upper:,} if sales stay slow)" if upper > amount else ""))
+                             if amount else f"Your expected sales cover the payments; a ₹{upper:,} bridge is ready if sales stay slow")
+                            + (f": about ₹{repaid_win:,.0f} is repaid from your sales by {window_end.isoformat()}; the rest "
+                               f"continues on Flex-EDI (~{exp_days} days in total) unless you prepay, free. No fee."
+                               if repaid_win is not None and exp_days else
+                               f": window to {window_end.isoformat()} ({window_days} days), no fee, repay early free."),
                 "repayment": (f"{flex_pct:g}% of each day's sales is deducted (no sales, no deduction); repay the rest any "
                               f"time free. Any balance on {window_end.isoformat()} continues on Flex-EDI at the same "
                               f"{apr}% with no fee."),
@@ -279,7 +294,7 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
             "quiet_hours_now": quiet_now,
             "channels": channels if not capped else [],
             "in_app_text": offer["headline"],
-            "soundbox_voice_hi": (f"नमस्ते! अगले कुछ दिनों में आपको लगभग {amount:,} रुपये की ज़रूरत पड़ सकती है। Paytm ऐप में "
+            "soundbox_voice_hi": (f"नमस्ते! अगले कुछ दिनों में आपको लगभग {(amount or upper):,} रुपये की ज़रूरत पड़ सकती है। Paytm ऐप में "
                                   f"पहले से मंज़ूर लोन देखें। बिक्री नहीं तो कटौती नहीं।") if nudge_consent and not capped else None,
             "opt_out": "Reply STOP in the app or say 'band karo' to the Soundbox; withdraw CREDIT_OFFER_NUDGE consent any time.",
             "frequency_cap": f"≤ 1 nudge per {NUDGE_CAP_DAYS} days",

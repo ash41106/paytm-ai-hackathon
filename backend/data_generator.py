@@ -7,6 +7,7 @@ kind = 'inflow' (customer -> merchant), 'outflow' (merchant -> someone) or 'p2p'
 from __future__ import annotations
 
 from datetime import datetime, timedelta, date
+import os
 from functools import lru_cache
 from typing import Any
 
@@ -14,8 +15,16 @@ import numpy as np
 import pandas as pd
 
 DAYS = 90
+
+
+def today() -> date:
+    """The app's "today". PULSE_DEMO_DATE=YYYY-MM-DD pins it so demo numbers and dates stay fixed; default: system date."""
+    pinned = os.environ.get("PULSE_DEMO_DATE")
+    return date.fromisoformat(pinned) if pinned else date.today()
+
+
 # The window ends yesterday so the charts look current; the seeded values do not depend on the date.
-END_DATE: date = date.today() - timedelta(days=1)
+END_DATE: date = today() - timedelta(days=1)
 START_DATE: date = END_DATE - timedelta(days=DAYS - 1)
 
 PERSONAS: dict[str, dict[str, Any]] = {

@@ -42,3 +42,15 @@
 - **UI:** ProactiveOfferCard shows lender, ₹0 fee, all-in APR, window and interest-if-held, with the expected/slow toggle and "View Bridge KFS". KfsModal has a `product` prop.
 - **Tests (test_forecast.py):** Bridge sizing, no fee and all-in = rate, window maths; principal never inflated (fit_fn called once, at the expected need); the no-compliant-lender case withholds the offer; Priya's Bridge offer ↔ Bridge KFS ↔ accept (amount = ceil(gap_point), upper option, wrong lender 409, over-upper rejected); opening-cash override at ₹50,000 (never an offer without a lender) and at ₹2,00,000 (no crunch).
 - **Gates:** pytest 195 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check: Priya's Bridge card (SMFG, ₹0 fee, 25.78%) and Bridge KFS for ₹36,000; balance override removes the offer; 0 console errors.
+
+## Round 4 fixes (score_round4.md, 88/100: items 1–4)
+1. **Monotone gap.** The default offer no longer falls back from the expected gap to the P20 gap when the expected gap is 0; that fallback caused the ₹14k → ₹16k jump. Both gaps are linear in opening cash with a fixed buffer, so they never rise as cash rises.
+   - When the expected need is 0, the offer is "slow_only": amount 0, with only the upper option shown ("your expected sales cover the payments; a ₹X bridge is ready if sales stay slow").
+   - Property test: for Priya and Ramesh, opening cash 0…₹2 lakh in ₹5k steps never increases gap_point, gap_p20, the default amount or the upper amount.
+2. **Honest headline.** The offer adds `expected_repaid_in_window_inr` (Flex deductions on expected sales within the window), `rolls_into_flex_inr` and `expected_total_days_if_not_prepaid` (Flex replay). The headline reads "about ₹X is repaid from your sales by <date>; the rest continues on Flex-EDI (~N days in total) unless you prepay, free". The card shows both rows.
+   - Priya as of 2026-12-19: ~₹5,568 repaid in the window, ~₹30,432 rolls into Flex, ~43 days in total.
+3. **Bridge frequency and fee note.** At most 1 Bridge per 90 days: BRIDGE_FREQUENCY_LIMIT, from non-cancelled Bridge sanctions, which now store `product`. The fee is shown as "waived by the lender for crunch bridges (simulated lender terms)" in the offer, the card and the Bridge KFS fee note.
+   - Also fixed: sanction ids are now unique per sanction (hash + random suffix). Before, re-accepting an identical KFS after a cancel collided on the primary key.
+4. **`PULSE_DEMO_DATE`.** The optional env var `data_generator.today()` pins "today" for the data window, the forecast, the KFS and checkout dates. The default is the system date. The test fixtures use the same helper.
+- **Tests:** 5 new in test_forecast.py (monotonicity property, honest headline, frequency limit unit and accept integration, demo-date env). test_fraud_graph's REFER test now clears Priya's sanction first, so test order does not matter.
+- **Gates:** pytest 200 passed. `npm run build` OK. smoke on :8100 (with PULSE_DEMO_DATE=2026-12-19) FAILURES: 0. checkout e2e FAILURES: 0. Headless check of the Bridge card and KFS ₹36,000, and the balance override: 0 console errors.

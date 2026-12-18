@@ -3,6 +3,7 @@ KFS hash binding, idempotent accept, Hindi labels, recovery/privacy fields and t
 from datetime import date, timedelta
 
 import pytest
+from data_generator import today as dg_today
 
 import database
 import kfs_engine as ke
@@ -58,7 +59,7 @@ def _removed_cap_fee():
 
 def test_cooling_off_dates(consented):
     k = consented.get("/api/kfs/kirana_ramesh/aditya_birla").json()
-    t = date.today()
+    t = dg_today()
     c = k["cooling_off"]
     assert c["ends_on"] == (t + timedelta(days=3)).isoformat()
     assert c["first_deduction_on"] == k["first_due_date"] == (t + timedelta(days=4)).isoformat()
@@ -93,7 +94,7 @@ def test_accept_binding_idempotency_and_sanction_letter(consented, client):
     assert r.status_code == 409 and r.json()["detail"]["code"] == "KFS_CHANGED"
     r1 = consented.post("/api/kfs/accept", json={**body, "kfs_sha256": k["kfs_sha256"]}).json()
     assert r1["status"] == "SANCTIONED" and not r1["idempotent_replay"]
-    assert r1["cooling_off_ends"] == (date.today() + timedelta(days=3)).isoformat()
+    assert r1["cooling_off_ends"] == (dg_today() + timedelta(days=3)).isoformat()
     sl = r1["sanction_letter"]
     assert sl["kfs_sha256"] == k["kfs_sha256"] and sl["principal_inr"] == k["loan"]["principal_inr"]
     assert "simulated" in r1["message"].lower()

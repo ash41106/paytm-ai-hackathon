@@ -12,6 +12,7 @@ import math
 from datetime import date, timedelta
 from typing import Any, Callable, Optional
 
+from data_generator import today as app_today
 from flex_edi_engine import total_repayable
 
 LENDERS: list[dict[str, Any]] = [
@@ -129,7 +130,7 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str = "", lang
     flex_pct, floor, cap = inp["flex_pct"], inp["floor"], inp["cap"]
     expected_days, max_days = ten["expected_days"], ten["max_days"]
     interest = ten["expected_interest_inr"]
-    today = today or date.today()
+    today = today or app_today()
     apr_all = all_in_apr(principal, interest, fee, expected_days)
     cool_end = today + timedelta(days=COOLING_OFF_DAYS)
     first_ded = cool_end + timedelta(days=1)

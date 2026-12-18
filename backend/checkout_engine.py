@@ -22,7 +22,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
-from data_generator import DAYS, PERSONAS, bill_ledger, get_transactions
+from data_generator import DAYS, PERSONAS, bill_ledger, get_transactions, today as app_today
 
 MODEL_VERSION = "checkout-affordability-v2.0"
 LENDER = "Aditya Birla Finance Ltd. (simulated NBFC; Paytm acts as LSP)"
@@ -141,7 +141,7 @@ def outstanding_principal(loan: dict[str, Any], today: date) -> tuple[float, flo
 
 
 def exposure(open_loans: list[dict[str, Any]], today: Optional[date] = None) -> dict[str, float]:
-    today = today or date.today()
+    today = today or app_today()
     amort = [outstanding_principal(l, today) for l in open_loans]
     live = [a for a in amort if a[0] > 0.005 or a[1] > 0]
     return {"open_loans": len(live),
@@ -300,7 +300,7 @@ def pre_approved(user_id: str, open_loans: list[dict[str, Any]]) -> dict[str, An
     line = credit_line(p)
     ex = exposure(open_loans)
     ok = stability_index(p) >= STABILITY_MIN and p["bill_pay_on_time_ratio"] >= ON_TIME_MIN
-    nxt = debit_dates(date.today(), p["salary_day"], 1)[0] - timedelta(days=1)
+    nxt = debit_dates(app_today(), p["salary_day"], 1)[0] - timedelta(days=1)
     return {
         "user_id": user_id, "segment": "Salaried UPI user", "name": PERSONAS[user_id]["name"],
         "available_balance": available_balance(float(PERSONAS[user_id].get("wallet_balance", 0)), open_loans),
@@ -321,7 +321,7 @@ def evaluate(user_id: str, category: str, amount: float, open_loans: list[dict[s
     t0 = time.perf_counter()
     p = profile_for(user_id)
     bal = available_balance(float(PERSONAS[user_id].get("wallet_balance", 0)), open_loans)
-    res = {"user_id": user_id, **evaluate_profile(p, bal, category, amount, open_loans, today or date.today(), n)}
+    res = {"user_id": user_id, **evaluate_profile(p, bal, category, amount, open_loans, today or app_today(), n)}
     res["model_version"] = MODEL_VERSION
     res["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
     return res

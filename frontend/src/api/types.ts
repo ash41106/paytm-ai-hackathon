@@ -161,7 +161,9 @@ export interface ProactiveOffer {
     product_code: 'BRIDGE'; lender_id: LenderId; lender_name: string; amount_inr: number; upper_amount_inr: number
     flex_pct: number; apr_pct: number; all_in_apr_pct: number; processing_fee_inr: number; tenure_days: number; repay_by: string
     interest_if_held_to_end_inr: number; total_if_held_to_end_inr: number; upper_interest_if_held_to_end_inr: number
-    product: string; headline: string; repayment: string
+    product: string; headline: string; repayment: string; fee_note: string
+    default_option: 'expected' | 'slow_only'
+    expected_repaid_in_window_inr: number | null; expected_total_days_if_not_prepaid: number | null; rolls_into_flex_inr: number | null
   } | null
   delivery: {
     scheduled_at: string; quiet_hours_ist: string; quiet_hours_now: boolean; channels: string[]

@@ -109,7 +109,7 @@ def test_bridge_offer_right_sized_no_fee_and_worded():
     assert o["processing_fee_inr"] == 0 and o["all_in_apr_pct"] == o["apr_pct"] == 24.0
     assert o["repay_by"] == "2027-01-01" and o["tenure_days"] == 14             # crunch end + 7 days
     assert o["interest_if_held_to_end_inr"] == round(5000 * 0.24 * 14 / 365, 2)
-    assert "no fee" in o["headline"] and "Repay early free" in o["headline"] and "credit line" not in o["headline"]
+    assert "no fee" in o["headline"].lower() and "repay early free" in o["headline"].lower() and "credit line" not in o["headline"]
     d = p["delivery"]
     assert d["scheduled_at"] == "2026-12-21T10:00:00+05:30" and "soundbox_voice_hi" in d["channels"] and "रुपये" in d["soundbox_voice_hi"]
     assert _plan(fc=_fc(gap=900000, point=800000))["offer"]["amount_inr"] == 60000  # capped at the limit
@@ -230,3 +230,63 @@ def test_nudge_outcomes_and_precision(consented):
         assert rep["judged"] >= 1 and rep["crunch_precision"] is not None
         row = next(r for r in rep["nudges"] if r["id"] == nid)
         assert row["crunch_happened"] == 1
+
+
+# ---------------- round 4 ----------------
+def test_gap_and_offer_monotone_in_opening_cash():
+    """Property: more opening cash never means a larger gap or a larger offer (0 … ₹2 lakh)."""
+    import pandas as pd
+    from data_generator import daily_settlements, get_transactions, PERSONAS
+    for mid in ("electronics_priya", "kirana_ramesh"):
+        d = daily_settlements(mid)
+        s = pd.Series(d.values, index=pd.to_datetime(d.index))
+        prev = None
+        for cash in range(0, 200001, 5000):
+            f = fe.forecast_from(s, get_transactions(mid), PERSONAS[mid]["upi"], opening_cash=cash)
+            p = _plan(fc=f) if f["crunch_detected"] else None
+            cur = (f["gap_point_inr"] if f["crunch_detected"] else 0.0, f["gap_p20_inr"] if f["crunch_detected"] else 0.0,
+                   (p["offer"]["amount_inr"] if p and p["offer"] else 0), (p["offer"]["upper_amount_inr"] if p and p["offer"] else 0))
+            if prev:
+                assert all(c <= q + 1e-6 for c, q in zip(cur, prev)), (mid, cash, cur, prev)
+            prev = cur
+
+
+def test_headline_shows_honest_repayment(consented):
+    database.cancel_sanctions("electronics_priya")
+    o = consented.get("/api/merchant/electronics_priya/analyze").json()["proactive_offer"]["offer"]
+    assert o["expected_repaid_in_window_inr"] is not None and o["expected_total_days_if_not_prepaid"] > o["tenure_days"]
+    assert o["rolls_into_flex_inr"] == pytest.approx(o["amount_inr"] - o["expected_repaid_in_window_inr"], abs=0.01)
+    assert "continues on Flex-EDI" in o["headline"] and f"{o['expected_total_days_if_not_prepaid']} days in total" in o["headline"]
+    assert "waived by the lender" in o["fee_note"]
+
+
+def test_bridge_frequency_limit():
+    p = _plan(last_bridge_at="2026-11-01")
+    assert not p["show_offer"] and "BRIDGE_FREQUENCY_LIMIT" in p["suppressed_reasons"]
+    assert _plan(last_bridge_at="2026-09-01")["show_offer"]
+
+
+def test_bridge_accept_blocks_next_bridge(consented):
+    database.cancel_sanctions("electronics_priya")
+    a = consented.get("/api/merchant/electronics_priya/analyze").json()
+    o = a["proactive_offer"]["offer"]
+    assert o, a["proactive_offer"]["suppressed_reasons"]
+    k = consented.get(f"/api/kfs/electronics_priya/{o['lender_id']}?product=bridge").json()
+    assert "waived by the lender" in k["loan"]["processing_fee_note"]
+    consented.post("/api/kfs/accept", json={"merchant_id": "electronics_priya", "lender_id": o["lender_id"],
+                                            "cooling_off_acknowledged": True, "kfs_sha256": k["kfs_sha256"], "product": "bridge"})
+    assert database.last_bridge("electronics_priya")
+    import main as m
+    uw = m._underwrite("electronics_priya")
+    plan = m._offer_plan("electronics_priya", uw, m._flex("electronics_priya", uw))
+    assert "BRIDGE_FREQUENCY_LIMIT" in plan["suppressed_reasons"]
+    database.cancel_sanctions("electronics_priya")
+    assert database.last_bridge("electronics_priya") is None  # cancelled (cooling-off exit / demo reset) does not count
+
+
+def test_demo_date_env_pins_today(monkeypatch):
+    import data_generator as dg
+    monkeypatch.setenv("PULSE_DEMO_DATE", "2026-12-18")
+    assert dg.today() == date(2026, 12, 18)
+    monkeypatch.delenv("PULSE_DEMO_DATE")
+    assert dg.today() == date.today()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+import uuid
 from datetime import timedelta
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -321,7 +322,7 @@ def _bridge_kfs(merchant_id: str, lender_id: str, amount: Optional[int], lang: s
         raise HTTPException(status_code=409, detail={"code": "NO_BRIDGE_OFFER", "reasons": plan["suppressed_reasons"]})
     if o["lender_id"] != lender_id:
         raise HTTPException(status_code=409, detail=f"The bridge is offered by {o['lender_name']} only (cheapest compliant lender)")
-    amount = amount or o["amount_inr"]
+    amount = amount or o["amount_inr"] or o["upper_amount_inr"]
     if amount % 1000 or amount > o["upper_amount_inr"]:
         raise HTTPException(status_code=422, detail=f"Bridge amount must be a multiple of ₹1,000, at most ₹{o['upper_amount_inr']:,}")
     apr, days = o["apr_pct"], o["tenure_days"]
@@ -341,7 +342,9 @@ def _bridge_kfs(merchant_id: str, lender_id: str, amount: Optional[int], lang: s
                  "tenure_note": (f"Bridge window: {days} days, repay by {o['repay_by']}. Early repayment is free and you pay "
                                  f"interest only for the days used. Any balance on {o['repay_by']} continues on Flex-EDI at "
                                  f"{apr}% with no fee (expected {cont['expected_days']} days in total)."),
-                 "processing_fee_inr": 0.0, "processing_fee_note": "None on the Bridge",
+                 "processing_fee_inr": 0.0,
+                 "processing_fee_note": "₹0: waived by the lender for crunch bridges (simulated lender terms); at most "
+                                        f"one bridge per {forecast_engine.BRIDGE_MIN_GAP_DAYS} days",
                  "total_interest_inr": interest, "total_amount_payable_inr": round(amount + interest, 2),
                  "net_disbursed_inr": float(amount), "rate_note": None,
                  "scenarios": [
@@ -412,9 +415,9 @@ def kfs_accept(body: KfsAccept):
                                                      "the KFS. Please review the updated KFS before accepting.",
                                                      "kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"]})
     subject = mask_upi(PERSONAS[body.merchant_id]["upi"])
-    sid = "SAN-" + kfs["kfs_sha256"][:12].upper()
+    sid = "SAN-" + kfs["kfs_sha256"][:8].upper() + "-" + uuid.uuid4().hex[:6].upper()  # unique per sanction
     letter = kfs_engine.sanction_letter(kfs, sid)
-    payload = {"status": "SANCTIONED", "sanction_id": sid, "kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"],
+    payload = {"status": "SANCTIONED", "sanction_id": sid, "product": body.product, "kfs_id": kfs["kfs_id"], "kfs_sha256": kfs["kfs_sha256"],
                "lender_name": kfs["lender"]["name"],
                "message": f"Sanctioned (simulated). ₹{kfs['loan']['net_disbursed_inr']:,.0f} would be disbursed directly by "
                           f"{kfs['lender']['name']} to your bank account after e-sign and mandate set-up.",
@@ -555,6 +558,18 @@ def _fit_fn(mid: str, uw: dict):
     return fit
 
 
+def _window_repaid_fn(fc: dict, hist: list[float]):
+    """Expected Flex deductions within the bridge window, from the forecast's expected sales (beyond the 14-day
+    horizon: the historical daily average)."""
+    pts = [f["forecast"] for f in fc.get("forecast", [])]
+    avg = sum(hist) / len(hist) if hist else 0.0
+
+    def repaid(days: int, pct: float) -> float:
+        sales = [pts[i] if i < len(pts) else avg for i in range(days)]
+        return sum(min(flex_edi_engine.DEFAULT_CAP, x * pct / 100) for x in sales)
+    return repaid
+
+
 def _offer_plan(mid: str, uw: dict, sim: dict, fc: dict | None = None) -> dict:
     from datetime import datetime, timezone
     hour_ist = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).hour
@@ -564,7 +579,8 @@ def _offer_plan(mid: str, uw: dict, sim: dict, fc: dict | None = None) -> dict:
                                       sum(s) / len(s) if s else 0.0, db.active_sanction(mid) is not None,
                                       db.nudge_consent_status(mid)["granted"], db.last_nudge(mid), hour_ist,
                                       repay_days_fn=lambda amt, pct: flex_edi_engine.plan(s, amt, apr, pct)["expected_days"],
-                                      apr_pct=apr, fit_fn=_fit_fn(mid, uw))
+                                      apr_pct=apr, fit_fn=_fit_fn(mid, uw), last_bridge_at=db.last_bridge(mid),
+                                      window_repaid_fn=_window_repaid_fn(fc or forecast_14d(mid), s))
 
 
 class NudgeConsent(Strict):

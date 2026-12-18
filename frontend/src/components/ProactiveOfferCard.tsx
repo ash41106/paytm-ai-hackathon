@@ -14,7 +14,8 @@ export default function ProactiveOfferCard({ merchantId, initial, forecast, onVi
   const [bal, setBal] = useState('')
   const [err, setErr] = useState<string | null>(null)
   const [upper, setUpper] = useState(false)
-  useEffect(() => { setPo(initial); setFc(forecast); setBal(''); setUpper(false) }, [initial, forecast])
+  useEffect(() => { setPo(initial); setFc(forecast); setBal(''); setUpper(initial.offer?.default_option === 'slow_only') }, [initial, forecast])
+  useEffect(() => { if (po.offer?.default_option === 'slow_only') setUpper(true) }, [po])
   const recompute = () => {
     const v = Number(bal)
     if (!Number.isFinite(v) || v < 0) { setErr('Enter a balance of ₹0 or more'); return }
@@ -47,19 +48,22 @@ export default function ProactiveOfferCard({ merchantId, initial, forecast, onVi
             <>
               <div className="mt-2 text-sm font-semibold text-navy">{o.headline}</div>
               <div className="mt-1 flex gap-1 text-xs">
-                <button onClick={() => setUpper(false)} className={`rounded-full px-2 py-0.5 ${!upper ? 'bg-navy text-white' : 'bg-white text-slate-600'}`}>Expected need {inr(o.amount_inr)}</button>
+                {o.amount_inr > 0 && <button onClick={() => setUpper(false)} className={`rounded-full px-2 py-0.5 ${!upper ? 'bg-navy text-white' : 'bg-white text-slate-600'}`}>Expected need {inr(o.amount_inr)}</button>}
                 {o.upper_amount_inr > o.amount_inr && (
                   <button onClick={() => setUpper(true)} className={`rounded-full px-2 py-0.5 ${upper ? 'bg-navy text-white' : 'bg-white text-slate-600'}`}>If sales stay slow {inr(o.upper_amount_inr)}</button>
                 )}
               </div>
               <dl data-testid="bridge" className="mt-1 grid grid-cols-2 gap-x-3 text-[11px] text-slate-700">
                 <dt>Lender</dt><dd>{o.lender_name}</dd>
-                <dt>Processing fee</dt><dd>₹0</dd>
+                <dt>Processing fee</dt><dd>₹0 (waived by lender, simulated)</dd>
+                {o.expected_repaid_in_window_inr !== null && <><dt>Repaid from sales in window</dt><dd>~{inr(o.expected_repaid_in_window_inr)}</dd></>}
+                {o.rolls_into_flex_inr !== null && <><dt>Continues on Flex if not prepaid</dt><dd>~{inr(o.rolls_into_flex_inr)} · ~{o.expected_total_days_if_not_prepaid} days in total</dd></>}
                 <dt>All-in APR</dt><dd>{o.all_in_apr_pct}% (no fee, simple interest)</dd>
                 <dt>Bridge window</dt><dd>{o.tenure_days} days, repay by {o.repay_by}</dd>
                 <dt>Interest if held to the end</dt><dd>{inr(upper ? o.upper_interest_if_held_to_end_inr : o.interest_if_held_to_end_inr, 2)}</dd>
               </dl>
               <div className="mt-0.5 text-[11px] text-emerald-800">{o.repayment}</div>
+              <div className="text-[11px] text-slate-500">{o.fee_note}</div>
               <button onClick={() => onView(upper ? o.upper_amount_inr : o.amount_inr, o.lender_id, null)}
                 className="mt-2 rounded-lg bg-navy px-3 py-1.5 text-xs font-semibold text-white">
                 View Bridge KFS for {inr(upper ? o.upper_amount_inr : o.amount_inr)}

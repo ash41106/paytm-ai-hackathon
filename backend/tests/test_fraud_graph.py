@@ -211,6 +211,8 @@ def test_b2b_concentration_alone_is_clear():
 
 def test_refer_holds_the_decision(consented, monkeypatch):
     import scorecard_ml
+    import database
+    database.cancel_sanctions("electronics_priya")
     real = fg.analyze_fraud("electronics_priya")
     refer = {**real, "decision": "REFER", "refer_for_review": True, "is_fraud_flagged": False,
              "evidence": ["test: referred"], "signals": {**real["signals"], "reciprocity": True}}
