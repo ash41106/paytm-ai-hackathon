@@ -31,14 +31,15 @@ DEFAULT_TENURE = 90
 
 def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool,
                decline_title: str | None = None,
-               plan_for: Optional[Callable[[float, float], dict]] = None) -> list[dict[str, Any]]:
+               plan_for: Optional[Callable[[float, float], dict]] = None,
+               under_review: bool = False) -> list[dict[str, Any]]:
     """`plan_for(principal, apr)` is the Flex-EDI engine plan (flex_edi_engine.plan) at the calibrated default %;
     the card's tenure and interest come from it, so they match the KFS and the simulator exactly."""
     seasonal = volatility > 0.6
     out = []
     for L in LENDERS:
         min_score = L["min_score"] - (40 if (L["seasonal_tolerant"] and seasonal) else 0)
-        eligible = (not fraud_flagged) and limit > 0 and score >= min_score
+        eligible = (not fraud_flagged) and (not under_review) and limit > 0 and score >= min_score
         factor = L["limit_factor"] * (1.1 if (L["seasonal_tolerant"] and seasonal) else 1.0)
         principal = int(round(limit * factor / 5000) * 5000) if eligible else 0
         apr = round(base_apr + L["apr_adj"], 2)
@@ -53,6 +54,7 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
             "tenure_days": days, "disbursal_tat": L["disbursal"],
             "ineligible_reason": None if eligible else (
                 "Circular-trading risk flag" if fraud_flagged
+                else "Under manual risk review" if under_review
                 else f"Score {score} below lender cut-off {min_score}" if score < min_score
                 else (decline_title or "No limit available")),
         })

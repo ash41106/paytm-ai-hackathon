@@ -62,6 +62,7 @@ export interface FraudSummary {
   refunds_excluded_inr: number
   decision: 'CLEAR' | 'REFER' | 'BLOCK'
   refer_for_review: boolean
+  reciprocity_by_window: Record<string, number>
   signals: Record<string, boolean>
   reason_codes: { code: string; text: string }[]
   data_scope: string
@@ -240,7 +241,7 @@ export interface FlexSim {
   }
 }
 
-export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'REJECTED_FRAUD' | 'DECLINED_SCORE'
+export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'REJECTED_FRAUD' | 'PENDING_REVIEW' | 'DECLINED_SCORE'
   | 'DECLINED_THIN_FILE' | 'DECLINED_LOW_GMV'
 
 export interface Analysis {

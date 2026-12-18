@@ -181,7 +181,7 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
     cfs = counterfactuals(get_scorecard(), feats, fraud, sr["score"], uw["limit"], uw["decision"])
     offers = kfs_engine.offer_menu(sr["score"], uw["limit"], apr_for(sr["score"]), feats["cashflow_volatility_index"],
                                    fraud["is_fraud_flagged"], decline_title=(uw["rejection"] or {}).get("title"),
-                                   plan_for=_plan_fn(merchant_id))
+                                   plan_for=_plan_fn(merchant_id), under_review=bool(fraud.get("refer_for_review")))
     reasons_txt = [r["text"] for r in sr["reason_codes"]]
     subject = mask_upi(persona["upi"])
     # By design every credit decision SHOWN to a borrower is logged (RBI digital-lending audit trail: the reason codes
@@ -193,10 +193,16 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
                               score=sr["score"], decision=uw["decision"], reason_codes=reasons_txt,
                               consent_hash=consent["consent_hash"],
                               details={"limit_inr": uw["limit"], "apr_pct": uw["apr"], "pd": sr["probability_of_default"]})
+        if fraud.get("refer_for_review"):
+            db.append_audit("FRAUD_REFER", subject, model_version=fraud["model_version"],
+                            score=int(fraud["circular_fraud_score"]), decision="REFER", reason_codes=fraud["evidence"],
+                            consent_hash=consent["consent_hash"], details={"signals": fraud["signals"]})
         if fraud["is_fraud_flagged"]:
             db.append_audit("FRAUD_FLAG", subject, model_version=fraud["model_version"],
                             score=int(fraud["circular_fraud_score"]), decision="BLOCK", reason_codes=fraud["evidence"],
                             consent_hash=consent["consent_hash"], details={"loops": fraud["cycle_count"]})
+    if fraud.get("refer_for_review"):  # idempotent: one OPEN case per merchant
+        db.enqueue_review(merchant_id, subject, fraud["model_version"], fraud["circular_fraud_score"], fraud["evidence"])
     fraud_public = {k: v for k, v in fraud.items() if k != "graph"}
     rejection = uw["rejection"]
     return {
@@ -234,7 +240,8 @@ def _plan_fn(mid: str):
 def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], decision_id: str) -> dict:
     uw = _underwrite(merchant_id)
     offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
-                                   uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"])
+                                   uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
+                                   under_review=bool(uw["fraud"].get("refer_for_review")))
     offer = next(o for o in offers if o["lender_id"] == lender_id)
     if not offer["eligible"]:
         raise HTTPException(status_code=409, detail=f"Not eligible with this lender: {offer['ineligible_reason']}")
@@ -386,6 +393,11 @@ def economics(body: EconomicsRequest):
 def risk_fraud_graph(merchant_id: MerchantId, role: str = Depends(require_role("RISK_OFFICER"))):
     require_consent(merchant_id)
     return analyze_fraud(merchant_id)
+
+
+@app.get("/api/risk/review-queue")
+def risk_review_queue(limit: int = 50, role: str = Depends(require_role("RISK_OFFICER"))):
+    return {"cases": db.list_reviews(max(1, min(limit, 200)))}
 
 
 @app.get("/api/risk/audit-logs")

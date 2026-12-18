@@ -73,6 +73,17 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             cooling_off_ends TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS review_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            merchant_id TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            model_version TEXT NOT NULL,
+            score REAL NOT NULL,
+            reason_codes TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('OPEN','CLEARED','BLOCKED')),
+            created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_review_open ON review_queue(merchant_id) WHERE status = 'OPEN';
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -294,3 +305,19 @@ def record_collections(rows: list[dict[str, Any]]) -> dict[str, int]:
 def reset_collections(merchant_id: str) -> int:
     with _lock, _conn() as c:
         return c.execute("DELETE FROM flex_collections WHERE merchant_id = ?", (merchant_id,)).rowcount
+
+
+def enqueue_review(merchant_id: str, subject: str, model_version: str, score: float, reason_codes: list[str]) -> bool:
+    """One OPEN review case per merchant (partial unique index); returns True if a new case was opened."""
+    with _lock, _conn() as c:
+        cur = c.execute("INSERT OR IGNORE INTO review_queue (merchant_id, subject, model_version, score, reason_codes, "
+                        "status, created_at) VALUES (?,?,?,?,?,'OPEN',?)",
+                        (merchant_id, subject, model_version, score, json.dumps(reason_codes), _now().isoformat()))
+        return cur.rowcount == 1
+
+
+def list_reviews(limit: int = 50) -> list[dict[str, Any]]:
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT id, merchant_id, subject, model_version, score, reason_codes, status, created_at "
+                         "FROM review_queue ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [{**dict(r), "reason_codes": json.loads(r["reason_codes"])} for r in rows]

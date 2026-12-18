@@ -33,26 +33,27 @@ CONFIG: dict[str, Any] = {
     "block_at": 75.0,
     "block_min_signals": 2,
     "block_on_signals": 3,        # three independent signals block regardless of the weighted score (evasion-robust)
-    "signal_thresholds": {"reciprocity": 0.25, "round_amount": 0.30, "concentration": 0.50, "loops": 3},
-    "window_days": 3,
+    "signal_thresholds": {"reciprocity_7d": 0.25, "reciprocity_30d": 0.35, "round_amount": 0.30, "concentration": 0.50,
+                          "loops": 3},
+    "refer_min_signals": 2,       # or score >= refer_at with a non-concentration signal (B2B concentration alone: CLEAR)
+    "window_days": 3,                       # a "fast" return (strongest evidence)
+    "windows": (3, 7, 30),                  # multi-window reciprocity: delayed rings are still measured
+    "window_weights": (1.0, 0.6, 0.3),      # how much a return in each band counts towards the score
     "max_cycle_len": 4,
     "max_ego_nodes": 300,
     "cycle_budget": 2000,
     "time_budget_s": 0.5,
-    "on_us_suffixes": ("@paytm",),
+    "on_us_suffixes": ("@paytm", "@ptyes", "@ptaxis", "@pthdfc", "@ptsbi"),  # Paytm handles incl. the @pt* PSP handles
     "calibration_note": "Weights and cut-offs are expert-set (not fitted on labelled fraud outcomes); "
                         "they are versioned here and must be validated on labelled cases before production.",
 }
 REVERSAL_KINDS = ("refund", "chargeback", "reversal")
 
 
-def _on_us(h: str) -> bool:
-    return h.endswith(CONFIG["on_us_suffixes"])
-
-
-def _is_round(amount: float) -> bool:
-    paise = int(round(amount * 100))
-    return paise >= 100_000 and paise % 100_000 == 0  # integer test: multiples of ₹1,000
+def _round_mask(amounts: pd.Series) -> pd.Series:
+    """Exact multiples of ₹1,000 (>= ₹1,000), tested on integer paise, not floats."""
+    paise = (amounts * 100).round().astype("int64")
+    return (paise >= 100_000) & (paise % 100_000 == 0)
 
 
 def _matched_round_trip(ins: list[tuple[pd.Timestamp, float]], outs: list[tuple[pd.Timestamp, float]],
@@ -97,9 +98,15 @@ def _time_ordered(cycle: list[str], times: dict[tuple[str, str], list], window: 
     return False
 
 
-def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> dict[str, Any]:
+def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True,
+                         my_handles: tuple[str, ...] = ()) -> dict[str, Any]:
+    """`my_handles`: every VPA/QR of the same merchant; they are merged into one ego node `me`."""
     cfg, t_start = CONFIG, time.perf_counter()
     window = pd.Timedelta(days=cfg["window_days"])
+    if my_handles:
+        alias = {h: me for h in my_handles}
+        df = df.assign(payer=df["payer"].replace(alias), payee=df["payee"].replace(alias))
+        df = df[df["payer"] != df["payee"]]  # transfers between the merchant's own handles are not trade
     kind = df["kind"] if "kind" in df.columns else pd.Series("inflow", index=df.index)
     rev = df[kind.isin(REVERSAL_KINDS)]
     trade = df[~kind.isin(REVERSAL_KINDS)]
@@ -117,19 +124,22 @@ def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> 
 
     # reciprocity: value that round-trips with the same counterparty inside the time window
     cps = set(inflow["payer"]) & set(outflow["payee"])
-    round_trip = 0.0
+    rt = {w: 0.0 for w in cfg["windows"]}
     if cps:
         ig = {k: g for k, g in inflow[inflow["payer"].isin(cps)].groupby("payer")}
         og = {k: g for k, g in outflow[outflow["payee"].isin(cps)].groupby("payee")}
         for cp in cps:
-            i, o = ig[cp], og[cp]
-            round_trip += _matched_round_trip(list(zip(i["ts"], i["amount"])), list(zip(o["ts"], o["amount"])), window)
-    reciprocity_ratio = min(1.0, round_trip / gmv)
-    returned = float(outflow[outflow["payee"].isin(set(inflow["payer"]))]["amount"].sum())
-    return_flow_ratio = min(1.0, returned / gmv)
+            ins, outs = list(zip(ig[cp]["ts"], ig[cp]["amount"])), list(zip(og[cp]["ts"], og[cp]["amount"]))
+            for w in cfg["windows"]:
+                rt[w] += _matched_round_trip(ins, outs, pd.Timedelta(days=w))
+    rec = {w: min(1.0, v / gmv) for w, v in rt.items()}
+    w3, w7, w30 = cfg["windows"]
+    a3, a7, a30 = cfg["window_weights"]
+    # banded: a fast return counts fully, a slower one partly (the 7d/30d values include the faster bands)
+    reciprocity_ratio = min(1.0, a3 * rec[w3] + a7 * (rec[w7] - rec[w3]) + a30 * (rec[w30] - rec[w7]))
+    return_flow_ratio = rec[w30]  # windowed: value paid back to the same handle within 30 days
 
-    paise = (trade["amount"] * 100).round().astype("int64")
-    trade = trade.assign(_round=(paise >= 100_000) & (paise % 100_000 == 0))
+    trade = trade.assign(_round=_round_mask(trade["amount"]))
     inflow = trade[trade["payee"] == me]
     round_amount_ratio = float(inflow["_round"].mean()) if len(inflow) else 0.0
     by_payer = net_in_by_cp.sort_values(ascending=False)
@@ -149,7 +159,10 @@ def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> 
         vol[v] += d["weight"]
     hop1 = set(G.successors(me)) | set(G.predecessors(me))
     hop2 = {n for h in hop1 for n in (set(G.successors(h)) | set(G.predecessors(h)))}
-    ego = sorted(({me} | hop1 | hop2) - {me}, key=lambda n: -vol[n])[: cfg["max_ego_nodes"]]
+    # two-way counterparties are always kept (decoy padding with high-volume one-way handles cannot push them out)
+    two_way = sorted(set(G.successors(me)) & set(G.predecessors(me)), key=lambda n: -vol[n])
+    rest = sorted(({me} | hop1 | hop2) - {me} - set(two_way), key=lambda n: -vol[n])
+    ego = (two_way + rest)[: max(cfg["max_ego_nodes"], len(two_way))]
     E = G.subgraph([me] + ego).copy()
 
     times: dict[tuple[str, str], list] = defaultdict(list)
@@ -190,20 +203,22 @@ def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> 
          + w["loops"] * min(1.0, len(cycles) / n["loops"]))
     score = round(100 * s, 1)
     th = cfg["signal_thresholds"]
-    signals = {"reciprocity": reciprocity_ratio >= th["reciprocity"], "round_amount": round_amount_ratio >= th["round_amount"],
+    signals = {"reciprocity": rec[w7] >= th["reciprocity_7d"] or rec[w30] >= th["reciprocity_30d"],
+               "round_amount": round_amount_ratio >= th["round_amount"],
                "concentration": payer_concentration_index >= th["concentration"], "loops": len(cycles) >= th["loops"]}
     n_sig = sum(signals.values())
     if (score >= cfg["block_at"] and n_sig >= cfg["block_min_signals"]) or n_sig >= cfg["block_on_signals"]:
         decision = "BLOCK"
-    elif score >= cfg["refer_at"] or n_sig >= 1:
-        decision = "REFER"
+    elif (n_sig >= cfg["refer_min_signals"] or truncated
+          or (score >= cfg["refer_at"] and any(v for k, v in signals.items() if k != "concentration"))):
+        decision = "REFER"   # incomplete analysis (truncated) is never CLEAR
     else:
         decision = "CLEAR"
 
     reason_codes = []
-    if signals["reciprocity"] or reciprocity_ratio > 0.10:
-        reason_codes.append({"code": "FG01_ROUND_TRIP", "text": f"{reciprocity_ratio * 100:.0f}% of net collections were paid back "
-                             f"to the same handle within {cfg['window_days']} days (₹{round_trip:,.0f})"})
+    if signals["reciprocity"] or rec[w30] > 0.10:
+        reason_codes.append({"code": "FG01_ROUND_TRIP", "text": f"Paid back to the same handle: {rec[w3] * 100:.0f}% of net "
+                             f"collections within {w3} days, {rec[w7] * 100:.0f}% within {w7}, {rec[w30] * 100:.0f}% within {w30}"})
     if cycles:
         reason_codes.append({"code": "FG02_LOOPS", "text": f"{len(cycles)} distinct time-ordered money loop(s) through the merchant "
                              f"involving {len(loop_nodes) - 1} counterparty handle(s)"})
@@ -227,11 +242,14 @@ def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> 
               "round_ratio": round(d["round_count"] / d["count"], 2), "is_suspicious": (u, v) in loop_edges}
              for u, v, d in sub.edges(data=True)]
 
+    if truncated:
+        reason_codes.append({"code": "FG05_INCOMPLETE", "text": "Loop search hit its compute budget: referred for manual review"})
     proof = [" → ".join(mask_upi(x) for x in c + [c[0]]) for c in sorted(cycles, key=len)[:5]]
     return {
         "model_version": cfg["version"],
         "reciprocity_ratio": round(reciprocity_ratio, 4),
         "return_flow_ratio": round(return_flow_ratio, 4),
+        "reciprocity_by_window": {f"{w}d": round(v, 4) for w, v in rec.items()},
         "round_amount_ratio": round(round_amount_ratio, 4),
         "payer_concentration_index": round(payer_concentration_index, 4),
         "scc_count": sum(1 for c in nx.strongly_connected_components(E) if len(c) > 1 and me in c),
@@ -258,7 +276,8 @@ def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> 
 
 @lru_cache(maxsize=64)
 def _cached(persona_id: str, n_txns: int, last_ts: str) -> dict[str, Any]:
-    return analyze_transactions(get_transactions(persona_id), PERSONAS[persona_id]["upi"])
+    p = PERSONAS[persona_id]
+    return analyze_transactions(get_transactions(persona_id), p["upi"], my_handles=tuple(p.get("handles", ())))
 
 
 def analyze_fraud(persona_id: str) -> dict[str, Any]:

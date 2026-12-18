@@ -278,7 +278,7 @@ def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[s
     """Decision, limit, APR (None unless approved) and an honest rejection message consistent with the score."""
     flagged = bool(fraud["is_fraud_flagged"])
     thin = thin_file_reasons(feats)
-    limit = 0 if (flagged or thin) else limit_for(score, feats["monthly_gmv"], False)
+    limit = 0 if (flagged or thin or fraud.get("refer_for_review")) else limit_for(score, feats["monthly_gmv"], False)
     rejection = None
     if flagged:
         decision = "REJECTED_FRAUD"
@@ -289,6 +289,16 @@ def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[s
                         f"This does not reflect genuine sales, so lenders cannot extend credit on it."),
             "evidence": list(fraud.get("evidence", [])),
             "appeal": f"{REVIEW_PATH} Grievance Redressal Officer: gro@lender.example (demo placeholder)",
+        }
+    elif fraud.get("refer_for_review"):
+        decision = "PENDING_REVIEW"
+        rejection = {
+            "title": "Your application is with a risk analyst",
+            "summary": ("Some patterns in your UPI collections need a human check before any credit is offered. "
+                        "This is not a rejection, and no offer can be accepted until the review is complete."),
+            "evidence": list(fraud.get("evidence", [])),
+            "appeal": ("A risk analyst reviews within 2 working days and you will be told the outcome and the specific "
+                       "reason. You can share invoices or supplier bills to speed this up."),
         }
     elif thin:
         decision = "DECLINED_THIN_FILE"

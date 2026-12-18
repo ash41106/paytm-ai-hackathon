@@ -15,3 +15,12 @@
 - Numbers: Ramesh 0.0 CLEAR, Priya 0.5 CLEAR, Vikram 82.0 BLOCK (4 loops, reciprocity 39%, 3 signals); Vikram's score is 306 and he stays REJECTED_FRAUD.
 - Tests: `backend/tests/test_fraud_graph.py` has 12 tests: refunds are not loops, a trade partner is not blocked, a ±₹7 jittered ring is blocked, a 60-day return is not a loop, third-party-only loops are excluded and loops are unique, thinnest-leg volume, on-us scope, a 50k-txn perf budget under 2 s, the integer round test, cache invalidation, endpoint RBAC/consent/422/token ids, and salt fail-closed.
 - Gates: pytest 151 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. Headless check of the Risk view for 3 personas: 0 console errors. Production gaps are in HANDOVER section 8.
+
+## Round 2 fixes (score_round2.md, 85/100: items 1–4, plus the dead code and the B2B REFER from item 5)
+1. **REFER holds the decision.** The decision becomes `PENDING_REVIEW`: limit 0, no APR, every offer ineligible ("Under manual risk review"), and KFS accept returns 409. The analyze call writes an audit row `FRAUD_REFER` and opens one case in the new `review_queue` table. The partial unique index allows only one OPEN case per merchant, so repeat analyze calls add nothing. A RISK_OFFICER can read the queue at `GET /api/risk/review-queue`.
+2. **Multi-window reciprocity** (3, 7 and 30 days). The score bands returns by speed (weights 1.0, 0.6, 0.3). The signal fires at 7d ≥ 25% or 30d ≥ 35%, and `reciprocity_by_window` is returned. A ring with a 4, 6 or 10-day delay is still REFER or BLOCK.
+3. **Truncated loop search forces REFER**, with reason code FG05_INCOMPLETE. Two-way counterparties are always kept in the ego-net before the volume cap, so decoy padding cannot push them out.
+4. **On-us handles** now include @ptyes, @ptaxis, @pthdfc and @ptsbi. All of a merchant's handles and QRs can be merged into one node (`my_handles`, or `handles` in the persona data).
+5. **Clean-up:** the dead `_is_round` and `_on_us` are replaced by one `_round_mask`. `return_flow_ratio` now uses the 30-day windowed value. REFER needs 2 signals, or a score ≥ 40 with a signal other than concentration, so a B2B merchant whose only signal is concentration stays CLEAR.
+- **Demo outcomes:** Ramesh 0.0 CLEAR (score 779, approved), Priya 0.5 CLEAR (668, approved), Vikram 82.0 BLOCK (303, REJECTED_FRAUD).
+- **Gates:** pytest 159 passed (20 F4 tests). `npm run build` OK. smoke on :8100 FAILURES: 0. Headless check of the Risk view for 3 personas: 0 console errors.
