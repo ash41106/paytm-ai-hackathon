@@ -39,10 +39,14 @@ def test_loss_rate_from_scorecard_bands():
     sc = get_scorecard()
     pds = r["losses"]["band_pd_annual_pct"]
     assert pds["750+"] < pds["600+"]  # better band, lower PD
-    pd_annual = sum(ue.DEFAULT_BAND_MIX[b] * sc.pd_at(m) for b, m in {"750+": 775, "720+": 735, "680+": 700, "640+": 660, "600+": 620}.items())
+    k = BASE["pd_multiplier"]
+    assert k == 2.5 and BASE["flex_loss_reduction_pct"] == 0  # calibrated up; no Flex credit in the base case
+    pd_annual = sum(ue.DEFAULT_BAND_MIX[b] * min(0.99, sc.pd_at(m) * k)
+                    for b, m in {"750+": 775, "720+": 735, "680+": 700, "640+": 660, "600+": 620}.items())
     assert r["per_loan"]["pd_annual_pct"] == pytest.approx(pd_annual * 100, abs=0.01)
     pd_loan = 1 - (1 - pd_annual) ** (BASE["tenure_days"] / 365)
-    assert r["per_loan"]["expected_loss_rate_pct"] == pytest.approx(pd_loan * 0.65 * 0.8 * 100, abs=0.002)
+    assert r["per_loan"]["expected_loss_rate_pct"] == pytest.approx(pd_loan * 0.65 * 100, abs=0.002)
+    assert r["per_loan"]["annual_credit_cost_pct"] == pytest.approx(pd_loan * 0.65 * 365 / BASE["tenure_days"] * 100, abs=0.01)
     assert "F3" in r["losses"]["flex_source"]
 
 
@@ -89,3 +93,35 @@ def test_endpoint_validation_and_defaults(consented):
     assert d["apr_pct"] == BASE["apr_pct"] and d["lender_fee_pct"] == BASE["lender_fee_pct"]
     r = consented.post("/api/economics/simulate", json={"scenario": "bear"}).json()
     assert r["scenario"] == "bear"
+
+
+
+# ---------------- round 2 ----------------
+def test_bear_case_annual_credit_cost_at_least_3pct_and_flex_only_in_bull():
+    s = _sim()["scenarios"]
+    assert s["bear"]["annual_credit_cost_pct"] >= 3.0
+    assert (s["bear"]["pd_multiplier"], s["base"]["pd_multiplier"], s["bull"]["pd_multiplier"]) == (4.0, 2.5, 1.5)
+    assert s["bear"]["flex_loss_reduction_pct"] == 0 and s["base"]["flex_loss_reduction_pct"] == 0
+    assert s["bull"]["flex_loss_reduction_pct"] > 0
+
+
+def test_pool_level_dlg():
+    r = _sim(dlg_pct=0.5)
+    an = r["annual"]
+    assert an["dlg_payout_cr"] == pytest.approx(min(0.005 * an["disbursed_cr"], an["pool_losses_cr"]), abs=0.02)
+    assert an["lender_bears_cr"] == pytest.approx(an["pool_losses_cr"] - an["dlg_payout_cr"], abs=0.02) and an["lender_bears_cr"] > 0
+    full = _sim(dlg_pct=5)["annual"]
+    assert full["paytm_share_of_losses_pct"] == 100.0  # losses below the cap: Paytm bears them all
+
+
+def test_model_vs_cfo_plan_and_levers():
+    r = _sim()
+    v = r["views"]
+    assert v["cfo_plan"]["pd_multiplier"] == 3.0 and v["cfo_plan"]["flex_loss_reduction_pct"] == 0
+    assert v["model_scorecard"]["annual_net_cr"] > r["annual"]["net_cr"] > v["cfo_plan"]["annual_net_cr"]
+    be = r["break_even_pd_multiplier"]
+    assert be and abs(_sim(pd_multiplier=be)["annual"]["net_cr"]) < 0.05
+    for lv in r["levers_to_profit_cfo_plan"]:
+        if lv["break_even_value"] is not None:
+            q = {**BASE, **{"pd_multiplier": 3.0, "lgd_pct": 70.0, "flex_loss_reduction_pct": 0.0}, lv["lever"]: lv["break_even_value"]}
+            assert abs(ue.simulate(q, get_scorecard().pd_at)["annual"]["net_cr"]) < 0.2  # value rounded to 2 dp

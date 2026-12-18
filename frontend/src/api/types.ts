@@ -503,16 +503,21 @@ export interface Economics {
     all_in_apr_pct: number; within_apr_cap: boolean; paytm_fee_share_inr: number; paytm_interest_share_inr: number
     paytm_collection_fee_inr: number; bridge_fee_forgone_inr: number; dlg_payout_inr: number; cost_to_serve_inr: number
     cost_to_serve_breakdown: Record<string, number>; net_inr: number; net_margin_bps_of_ticket: number
-    pd_annual_pct: number; pd_per_loan_pct: number; expected_loss_rate_pct: number
+    pd_annual_pct: number; pd_per_loan_pct: number; expected_loss_rate_pct: number; annual_credit_cost_pct: number; pd_multiplier: number
   }
   annual: {
     eligible_merchants: number; borrowers: number; loans: number; cycles_per_borrower: number; disbursed_cr: number
     revenue_cr: number; dlg_payout_cr: number; cost_to_serve_cr: number; scoring_cost_cr: number; net_cr: number
     dlg_capital_cr: number; return_on_dlg_capital_pct: number | null
+    pool_losses_cr: number; lender_bears_cr: number; paytm_share_of_losses_pct: number
   }
+  views: Record<'model_scorecard' | 'cfo_plan', { annual_net_cr: number; net_per_loan_inr: number; loss_rate_pct: number; annual_credit_cost_pct: number; pd_multiplier: number }>
+  break_even_pd_multiplier: number | null
+  levers_to_profit_cfo_plan: { lever: string; current: number; break_even_value: number | null }[]
+  pd_calibration_note: string
   waterfall: { name: string; value: number }[]
   break_even: { loss_rate_pct: number | null; current_loss_rate_pct: number; headroom_x: number | null; note: string }
-  scenarios: Record<'bear' | 'base' | 'bull', { annual_net_cr: number; net_per_loan_inr: number; loss_rate_pct: number }>
+  scenarios: Record<'bear' | 'base' | 'bull', { annual_net_cr: number; net_per_loan_inr: number; loss_rate_pct: number; annual_credit_cost_pct: number; pd_multiplier: number; flex_loss_reduction_pct: number }>
   tornado: { lever: string; low_cr: number; high_cr: number; swing_cr: number }[]
   losses: { band_mix: Record<string, number>; band_pd_annual_pct: Record<string, number>; lgd_pct: number; flex_loss_reduction_pct: number; flex_source: string }
   who_pays: string[]

@@ -137,8 +137,8 @@ class EconomicsRequest(Strict):
     bridge_share_pct: float = Field(10, ge=0, le=100)
     dlg_pct: float = Field(3, ge=0, le=5)  # RBI DLG cap 5%
     lgd_pct: float = Field(65, ge=0, le=100)
-    pd_multiplier: float = Field(1.0, gt=0, le=5)
-    flex_loss_reduction_pct: float = Field(20, ge=0, le=60)
+    pd_multiplier: float = Field(2.5, gt=0, le=6)   # scorecard PDs × 2.5 until live vintages (synthetic training)
+    flex_loss_reduction_pct: float = Field(0, ge=0, le=60)  # no Flex credit in the base case
     cost_to_serve_inr: float = Field(500, ge=0, le=5000)
     fraud_graph_prevention_pct: float = Field(85, ge=0, le=100)  # illustrative section only
 

@@ -62,7 +62,7 @@ flowchart LR
 1. **Ramesh**: ₹60K pre-approved card → move the Flex-EDI slider → **View KFS & Accept** → tick cooling-off → sanctioned.
 2. **Priya** → **Risk & NBFC** tab (Risk Officer role): the Fixed vs Flex chart shows red bounce crosses and **0 Flex bounces**.
 3. **Vikram**: the red glowing loop graph and loop proof, with the -113 pts reason code. Then click **Revoke consent** in the top bar to show the backend blocking underwriting live.
-4. **Paytm Profit** tab: ~₹98 Cr annual net revenue at the base case, with **₹0 CAC**.
+4. **Paytm Profit** tab: honest LSP/distributor unit economics: base ≈ ₹5 Cr a year (₹188 net per loan, PDs calibrated ×2.5), shown next to the scorecard model (₹18 Cr) and a CFO plan (about break-even), with bear/bull scenarios, a tornado chart and the levers to profit.
 
 ## Security controls that are actually enforced
 | Control | Where |

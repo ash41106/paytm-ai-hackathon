@@ -9,7 +9,7 @@ const DEFAULTS: EconomicsInput = {
   scenario: 'base', active_soundbox_merchants: 3_000_000, eligible_pct: 35, offer_conversion_pct: 12,
   avg_loan_ticket_inr: 62_500, tenure_days: 93, repeat_pct: 50, apr_pct: 23.31, lender_fee_pct: 2.21,
   fee_share_pct: 60, interest_share_pct: 8, collection_fee_pct: 0.5, bridge_share_pct: 10, dlg_pct: 3, lgd_pct: 65,
-  pd_multiplier: 1, flex_loss_reduction_pct: 20, cost_to_serve_inr: 500, fraud_graph_prevention_pct: 85,
+  pd_multiplier: 2.5, flex_loss_reduction_pct: 0, cost_to_serve_inr: 500, fraud_graph_prevention_pct: 85,
 }
 type K = Exclude<keyof EconomicsInput, 'scenario'>
 const SLIDERS: { key: K; label: string; min: number; max: number; step: number; fmt: (v: number) => string; hyp?: boolean }[] = [
@@ -26,9 +26,9 @@ const SLIDERS: { key: K; label: string; min: number; max: number; step: number; 
   { key: 'collection_fee_pct', label: 'Collection fee (of collected)', min: 0, max: 2, step: 0.05, fmt: (v) => `${v}%` },
   { key: 'bridge_share_pct', label: 'Bridge share (₹0 fee)', min: 0, max: 50, step: 5, fmt: (v) => `${v}%` },
   { key: 'dlg_pct', label: 'DLG (RBI cap 5%)', min: 0, max: 5, step: 0.5, fmt: (v) => `${v}%` },
-  { key: 'pd_multiplier', label: 'PD stress × scorecard', min: 0.5, max: 4, step: 0.1, fmt: (v) => `×${v}` },
+  { key: 'pd_multiplier', label: 'PD calibration × scorecard (×2.5 until live vintages)', min: 0.5, max: 6, step: 0.1, fmt: (v) => `×${v}` },
   { key: 'lgd_pct', label: 'LGD', min: 20, max: 100, step: 5, fmt: (v) => `${v}%` },
-  { key: 'flex_loss_reduction_pct', label: 'Flex loss reduction (F3 estimate)', min: 0, max: 60, step: 5, fmt: (v) => `${v}%`, hyp: true },
+  { key: 'flex_loss_reduction_pct', label: 'Flex loss credit (bull only by default)', min: 0, max: 60, step: 5, fmt: (v) => `${v}%`, hyp: true },
   { key: 'cost_to_serve_inr', label: 'Cost to serve / loan', min: 100, max: 2000, step: 50, fmt: (v) => `₹${v}` },
 ]
 const cr = (v: number) => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`
@@ -90,9 +90,30 @@ export default function PaytmProfitView() {
             <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
               <Kpi label={`Annual net (${input.scenario})`} value={cr(an!.net_cr)} sub={`${an!.loans.toLocaleString('en-IN')} loans · ${cr(an!.disbursed_cr)} disbursed`} tone={an!.net_cr > 0 ? 'ok' : 'warn'} />
               <Kpi label="Net per loan" value={inr(pl!.net_inr)} sub={`${pl!.net_margin_bps_of_ticket} bps of ticket`} tone={pl!.net_inr > 0 ? 'ok' : 'warn'} />
-              <Kpi label="Expected loss / loan" value={`${pl!.expected_loss_rate_pct}%`} sub={`break-even ${data.break_even.loss_rate_pct ?? '∞'}%${data.break_even.headroom_x ? ` · ${data.break_even.headroom_x}× headroom` : ''}`} />
+              <Kpi label="Credit cost" value={`${pl!.annual_credit_cost_pct}% / yr`} sub={`${pl!.expected_loss_rate_pct}% per ${pl!.tenure_days}-day loan · break-even ${data.break_even.loss_rate_pct ?? '∞'}%`} tone={data.break_even.headroom_x !== null && data.break_even.headroom_x < 1.5 ? 'warn' : 'ok'} />
               <Kpi label="Return on DLG capital" value={an!.return_on_dlg_capital_pct === null ? 'n/a' : `${an!.return_on_dlg_capital_pct}%`} sub={`DLG capital ${cr(an!.dlg_capital_cr)}`} />
             </div>
+            <Card title="Model (scorecard) vs CFO plan" icon={<Info className="h-4 w-4 text-cyan" />}>
+              <table data-testid="views" className="w-full text-xs">
+                <thead className="text-[11px] uppercase text-slate-500"><tr><th className="text-left">View</th><th>PD ×</th><th>Credit cost / yr</th><th>Net / loan</th><th>Annual net</th></tr></thead>
+                <tbody>
+                  {([['Model (scorecard PDs as trained)', data.views.model_scorecard], [`This view (${input.scenario})`, { annual_net_cr: an!.net_cr, net_per_loan_inr: an!.loans ? an!.net_cr * 1e7 / an!.loans : 0, annual_credit_cost_pct: pl!.annual_credit_cost_pct, pd_multiplier: pl!.pd_multiplier, loss_rate_pct: pl!.expected_loss_rate_pct }],
+                    ['CFO plan (PD ×3, LGD 70%, no Flex credit)', data.views.cfo_plan]] as [string, Economics['views']['cfo_plan']][]).map(([k, v]) => (
+                    <tr key={k} className="border-t border-slate-100 text-center">
+                      <td className="py-1 text-left">{k}</td><td>×{v.pd_multiplier}</td><td>{v.annual_credit_cost_pct}%</td>
+                      <td className={v.net_per_loan_inr < 0 ? 'text-bad' : ''}>{inr(v.net_per_loan_inr)}</td>
+                      <td className={`font-semibold ${v.annual_net_cr < 0 ? 'text-bad' : 'text-navy'}`}>{cr(v.annual_net_cr)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="mt-2 text-xs text-slate-600">Break-even at PD ×{data.break_even_pd_multiplier ?? '—'}. Paytm bears {an!.paytm_share_of_losses_pct}% of pool losses (DLG cap {input.dlg_pct}% of the pool; lender bears {cr(an!.lender_bears_cr)}).</div>
+              <div data-testid="levers" className="mt-1 text-xs text-slate-600">
+                <b>Levers to profit under the CFO plan</b> (each alone, to break even): {data.levers_to_profit_cfo_plan.filter((l) => l.break_even_value !== null)
+                  .map((l) => `${l.lever} ${l.current} → ${l.break_even_value}`).join(' · ')}. Scale lowers fixed scoring cost only; it does not fix per-loan economics.
+              </div>
+              <div className="mt-1 text-[11px] text-amber-700">{data.pd_calibration_note}</div>
+            </Card>
             <Card title="Per-loan P&L (who pays what)" icon={<BadgeIndianRupee className="h-4 w-4 text-cyan" />}
               right={<Badge tone={pl!.within_apr_cap ? 'ok' : 'bad'}>borrower all-in APR {pl!.all_in_apr_pct}% {pl!.within_apr_cap ? '≤ 36%' : '> 36%'}</Badge>}>
               <table data-testid="per-loan" className="w-full text-sm">
@@ -126,7 +147,7 @@ export default function PaytmProfitView() {
                     <Bar dataKey="value">{['bear', 'base', 'bull'].map((s) => <Cell key={s} fill={s === 'bear' ? '#F59E0B' : s === 'base' ? '#002970' : '#10B981'} />)}</Bar>
                   </BarChart>
                 </ResponsiveContainer>
-                <div className="text-[11px] text-slate-500">Bear: conversion −30%, PD ×1.5, no Flex effect, cost +30%, shares −20%. Bull: the reverse, milder.</div>
+                <div className="text-[11px] text-slate-500">Bear: PD ×4, no Flex credit, conversion −30%, cost +30%, shares −20% (credit cost {data.scenarios.bear.annual_credit_cost_pct}%/yr). Base: PD ×2.5. Bull: PD ×1.5 with a 20% Flex credit, conversion +25%, cost −15%, shares +10%.</div>
               </Card>
               <Card title="Tornado: ±20% on each lever (Δ annual net)" icon={<Info className="h-4 w-4 text-cyan" />}>
                 <div data-testid="tornado" className="space-y-1">
