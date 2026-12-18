@@ -119,7 +119,7 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
 
 
 def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str = "", lang: str = "en",
-              today: date | None = None) -> dict[str, Any]:
+              today: date | None = None, overrides: dict[str, dict] | None = None) -> dict[str, Any]:
     """KFS for one lender offer. `sim` is flex_edi_engine.simulate() for this offer's principal and APR: the tenure,
     interest, total payable, max-tenure conversion and Trust Charter are all taken from it (one source of truth)."""
     L = next(l for l in LENDERS if l["id"] == offer["lender_id"])
@@ -229,6 +229,8 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str = "", lang
         "data_privacy": "Data is used only for the consented purpose (CREDIT_UW_90D) under the DPDP Act 2023. You can revoke consent at any time in the app.",
         "first_due_date": first_ded.isoformat(),
     }
+    for section, vals in (overrides or {}).items():  # product-specific terms (e.g. the Bridge) are part of the hash
+        core[section] = {**core.get(section, {}), **vals}
     digest = hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
     kfs = {"kfs_id": f"KFS-{offer['lender_id'].upper()[:4]}-{digest[:10].upper()}", "kfs_sha256": digest, **core,
            "lang": lang, "labels": LABELS.get(lang, LABELS["en"]),

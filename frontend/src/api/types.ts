@@ -156,10 +156,12 @@ export interface Forecast {
 export interface ProactiveOffer {
   show_offer: boolean
   suppressed_reasons: string[]
+  /** the Bridge: never returned without a lender; withheld (null + NO_COMPLIANT_PRICING) if no lender can price it */
   offer: {
-    amount_inr: number; upper_amount_inr: number; flex_pct: number; expected_repay_days: number | null
-    lender_id: LenderId | null; min_ticket_note: string | null; product: string; headline: string
-    bridge: { repay_by: string; days: number; interest_if_repaid_then_inr: number | null; processing_fee_inr: number | null; text: string }
+    product_code: 'BRIDGE'; lender_id: LenderId; lender_name: string; amount_inr: number; upper_amount_inr: number
+    flex_pct: number; apr_pct: number; all_in_apr_pct: number; processing_fee_inr: number; tenure_days: number; repay_by: string
+    interest_if_held_to_end_inr: number; total_if_held_to_end_inr: number; upper_interest_if_held_to_end_inr: number
+    product: string; headline: string; repayment: string
   } | null
   delivery: {
     scheduled_at: string; quiet_hours_ist: string; quiet_hours_now: boolean; channels: string[]

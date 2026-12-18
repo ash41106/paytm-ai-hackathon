@@ -30,3 +30,15 @@
 - **Frontend:** a new `ProactiveOfferCard.tsx` (expected/slow toggle, bridge, opening cash plus recalculate, KFS opened for the offer's lender and %).
 - **Tests:** test_forecast.py now has 22 tests: the expected-vs-upper sizing for Priya within the limit, the bridge maths and the MIN_OFFER floor, the opening-cash override endpoint, the `scheduled_at` format, and the outcome/precision endpoints.
 - **Gates:** pytest 193 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check: Ramesh and Vikram have no card; Priya's card shows the assumption and the bridge, her KFS opens for ₹42,000, and entering ₹2,00,000 removes the offer. The Risk view shows the nudge-outcome line. 0 console errors.
+
+## Round 3 fixes (score_round3.md, 84/100: items 1–4, Bridge design)
+1. **Bridge product.** The proactive offer is now a short Bridge.
+   - Principal = the expected gap rounded UP to ₹1,000 (Priya ₹35,800 → ₹36,000). The slow-sales gap is only the upper option (₹60,000), and both are capped at the limit.
+   - Tenure = the crunch window + 7 days (18 days, repay by 2027-01-05). NO processing fee, simple interest for the days used, so the all-in APR equals the lender's rate (SMFG 25.78% ≤ 36%). Interest if held to the end is ₹457.68.
+   - Early repayment is free. Any balance at the end continues on Flex-EDI at the same rate with no fee.
+2. **No principal inflation.** The amount step-up and `MIN_OFFER` are removed; `fit_fn` prices the amount once and never changes it.
+3. **No compliant lender.** If no eligible lender's rate is ≤ 36% and covers the amount, the offer is `null`, `show_offer` is false and the reason is NO_COMPLIANT_PRICING. An offer is never returned without a lender.
+4. **Bridge KFS.** `GET /api/kfs/{m}/{lender}?product=bridge[&amount=]` shows fee ₹0, the window tenure, all-in APR = rate, a window scenario and a "continues on Flex" scenario. Product terms go through `build_kfs(overrides=…)`, so they are part of the sha256. It returns 409 if there is no Bridge offer or the lender is not the Bridge lender, and 422 above the upper option. Accept takes `product: "bridge"`.
+- **UI:** ProactiveOfferCard shows lender, ₹0 fee, all-in APR, window and interest-if-held, with the expected/slow toggle and "View Bridge KFS". KfsModal has a `product` prop.
+- **Tests (test_forecast.py):** Bridge sizing, no fee and all-in = rate, window maths; principal never inflated (fit_fn called once, at the expected need); the no-compliant-lender case withholds the offer; Priya's Bridge offer ↔ Bridge KFS ↔ accept (amount = ceil(gap_point), upper option, wrong lender 409, over-upper rejected); opening-cash override at ₹50,000 (never an offer without a lender) and at ₹2,00,000 (no crunch).
+- **Gates:** pytest 195 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check: Priya's Bridge card (SMFG, ₹0 fee, 25.78%) and Bridge KFS for ₹36,000; balance override removes the offer; 0 console errors.

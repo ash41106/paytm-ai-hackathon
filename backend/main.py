@@ -87,7 +87,8 @@ class KfsAccept(Strict):
     flex_pct: Optional[float] = Field(None, ge=5, le=15)
     cooling_off_acknowledged: bool
     kfs_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")  # the hash of the KFS the borrower was shown
-    amount_inr: Optional[int] = Field(None, ge=5000, le=500000)  # a right-sized amount below the limit (proactive offer)
+    amount_inr: Optional[int] = Field(None, ge=1000, le=500000)  # a right-sized amount below the limit (proactive offer)
+    product: Literal["flex", "bridge"] = "flex"
 
 
 ConsumerId = Literal["consumer_arjun"]
@@ -271,7 +272,9 @@ def _plan_fn(mid: str):
 
 
 def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: str = "en",
-             amount: Optional[int] = None) -> dict:
+             amount: Optional[int] = None, product: str = "flex") -> dict:
+    if product == "bridge":
+        return _bridge_kfs(merchant_id, lender_id, amount, lang)
     uw = _underwrite(merchant_id)
     offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                    uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
@@ -307,6 +310,54 @@ def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: 
     return kfs_engine.build_kfs(persona, offer, sim, lang=lang)
 
 
+def _bridge_kfs(merchant_id: str, lender_id: str, amount: Optional[int], lang: str) -> dict:
+    """KFS for the proactive Bridge: no processing fee, tenure = the crunch window, interest for the days used, so the
+    all-in APR is the lender's simple rate (must be within the cap). Amount <= the offer's upper option."""
+    uw = _underwrite(merchant_id)
+    sim0 = _flex(merchant_id, uw)
+    plan = _offer_plan(merchant_id, uw, sim0)
+    o = plan["offer"]
+    if not plan["show_offer"] or not o:
+        raise HTTPException(status_code=409, detail={"code": "NO_BRIDGE_OFFER", "reasons": plan["suppressed_reasons"]})
+    if o["lender_id"] != lender_id:
+        raise HTTPException(status_code=409, detail=f"The bridge is offered by {o['lender_name']} only (cheapest compliant lender)")
+    amount = amount or o["amount_inr"]
+    if amount % 1000 or amount > o["upper_amount_inr"]:
+        raise HTTPException(status_code=422, detail=f"Bridge amount must be a multiple of ₹1,000, at most ₹{o['upper_amount_inr']:,}")
+    apr, days = o["apr_pct"], o["tenure_days"]
+    if apr > kfs_engine.APR_CAP_ALL_IN:
+        raise HTTPException(status_code=409, detail="Bridge rate exceeds the all-in cap")
+    offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
+                                   uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
+                                   plan_for=_plan_fn(merchant_id))
+    offer = {**next(x for x in offers if x["lender_id"] == lender_id), "principal": amount, "processing_fee_inr": 0.0,
+             "processing_fee_pct": 0.0, "rate_reduced_for_apr_cap": False}
+    sim = flex_edi_engine.simulate(_settlements(merchant_id), amount, apr, flex_edi_engine.TARGET_TENURE_DAYS, o["flex_pct"])
+    interest = round(amount * apr / 100 * days / 365, 2)
+    cont = sim["tenure"]
+    overrides = {
+        "loan": {"type": "Bridge working-capital loan (no processing fee; Flex-EDI deductions)",
+                 "annual_percentage_rate_pct": round(apr, 2), "tenure_days": days, "expected_tenure_days": days,
+                 "tenure_note": (f"Bridge window: {days} days, repay by {o['repay_by']}. Early repayment is free and you pay "
+                                 f"interest only for the days used. Any balance on {o['repay_by']} continues on Flex-EDI at "
+                                 f"{apr}% with no fee (expected {cont['expected_days']} days in total)."),
+                 "processing_fee_inr": 0.0, "processing_fee_note": "None on the Bridge",
+                 "total_interest_inr": interest, "total_amount_payable_inr": round(amount + interest, 2),
+                 "net_disbursed_inr": float(amount), "rate_note": None,
+                 "scenarios": [
+                     {"scenario": f"bridge window ({days} days)", "days": days, "interest_inr": interest,
+                      "total_inr": round(amount + interest, 2), "apr_all_in_pct": round(apr, 2)},
+                     {"scenario": "balance continues on Flex-EDI (expected)", "days": cont["expected_days"],
+                      "interest_inr": cont["expected_interest_inr"], "total_inr": cont["expected_total_repayable"],
+                      "apr_all_in_pct": round(apr, 2)}],
+                 "scenario_note": "No fee, simple interest: the all-in APR equals the rate whatever the tenure; "
+                                  "you pay more in total only if you keep the money longer."},
+        "product": {"code": "BRIDGE", "repay_by": o["repay_by"], "window_days": days, "prepayment": "free, any time"},
+    }
+    return kfs_engine.build_kfs({**PERSONAS[merchant_id], "upi_masked": mask_upi(PERSONAS[merchant_id]["upi"])},
+                                offer, sim, lang=lang, overrides=overrides)
+
+
 class CollectionsRun(Strict):
     merchant_id: MerchantId
     flex_pct: Optional[float] = Field(None, ge=5, le=15)
@@ -335,11 +386,12 @@ def flex_collections_run(body: CollectionsRun, role: str = Depends(require_role(
 @app.get("/api/kfs/{merchant_id}/{lender_id}")
 def kfs_get(merchant_id: MerchantId, lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"],
             flex_pct: Optional[float] = None, lang: Literal["en", "hi"] = "en",
-            amount: Optional[int] = Query(None, ge=5000, le=500000)):
+            amount: Optional[int] = Query(None, ge=1000, le=500000),
+            product: Literal["flex", "bridge"] = "flex"):
     if flex_pct is not None and not 5 <= flex_pct <= 15:
         raise HTTPException(status_code=422, detail="flex_pct must be between 5 and 15")
     require_consent(merchant_id)
-    return _kfs_for(merchant_id, lender_id, flex_pct, lang, amount)
+    return _kfs_for(merchant_id, lender_id, flex_pct, lang, amount, product)
 
 
 @app.post("/api/kfs/accept")
@@ -354,7 +406,7 @@ def kfs_accept(body: KfsAccept):
         return {**existing, "idempotent_replay": True,
                 "message": f"You already have an active sanction ({existing['sanction_id']}) with {existing['lender_name']}; "
                            f"no second loan was created."}
-    kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct, amount=body.amount_inr)
+    kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct, amount=body.amount_inr, product=body.product)
     if kfs["kfs_sha256"] != body.kfs_sha256:
         raise HTTPException(status_code=409, detail={"code": "KFS_CHANGED", "message": "The terms changed since you viewed "
                                                      "the KFS. Please review the updated KFS before accepting.",
@@ -489,24 +541,17 @@ def risk_fraud_graph(merchant_id: MerchantId, role: str = Depends(require_role("
 
 
 def _fit_fn(mid: str, uw: dict):
-    """For a right-sized amount: the cheapest eligible lender and the highest Flex % (<= its calibrated default) whose
-    all-in APR with the lender's FIXED fee stays within the cap."""
-    hist = _settlements(mid)
+    """Bridge pricing: the cheapest eligible lender whose simple rate (= the all-in APR, the bridge has no fee) is within
+    the cap. The amount is never changed here."""
     offers = [o for o in kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                                uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
                                                plan_for=_plan_fn(mid), under_review=bool(uw["fraud"].get("refer_for_review")))
               if o["eligible"]]
 
     def fit(amount: int):
-        for o in offers:  # already sorted by all-in APR
-            fee = round(amount * o["processing_fee_pct"] / 100 * 1.18, 2)
-            pct = flex_edi_engine.calibrate_flex_pct(hist, amount, o["apr_pct"])
-            while pct >= flex_edi_engine.FLEX_MIN:
-                q = flex_edi_engine.plan(hist, amount, o["apr_pct"], pct)
-                if kfs_engine.all_in_apr(amount, q["interest"], fee, q["expected_days"]) <= kfs_engine.APR_CAP_ALL_IN:
-                    return {"lender_id": o["lender_id"], "flex_pct": pct, "apr_pct": o["apr_pct"], "fee_inr": fee}
-                pct -= flex_edi_engine.FLEX_STEP
-        return None
+        ok = [o for o in offers if o["apr_pct"] <= kfs_engine.APR_CAP_ALL_IN and amount <= o["principal"]]
+        o = min(ok, key=lambda o: o["apr_pct"]) if ok else None
+        return {"lender_id": o["lender_id"], "lender_name": o["lender_name"], "apr_pct": o["apr_pct"]} if o else None
     return fit
 
 

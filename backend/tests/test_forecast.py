@@ -85,19 +85,46 @@ def test_demo_personas():
     assert p["crunch_detected"] and p["crunch_in_days"] >= fe.MIN_LEAD_DAYS and p["committed_outflows"]
 
 
-def _fc(days=6, gap=6800.0):
-    return {"crunch_detected": True, "crunch_gap_inr": gap, "crunch_in_days": days,
-            "crunch_start": (date(2026, 12, 18) + timedelta(days=days - 1)).isoformat()}
+def _fc(days=6, gap=6800.0, point=None):
+    return {"crunch_detected": True, "crunch_gap_inr": gap, "gap_point_inr": point if point is not None else gap,
+            "crunch_in_days": days, "crunch_start": (date(2026, 12, 18) + timedelta(days=days - 1)).isoformat(),
+            "crunch_end": (date(2026, 12, 18) + timedelta(days=days + 1)).isoformat()}
 
 
-def test_offer_right_sized_and_worded():
-    p = fe.offer_plan(_fc(), 60000, 10, 4000, False, True, None, 12, today=date(2026, 12, 18))
-    assert p["show_offer"] and p["offer"]["amount_inr"] == 7000
-    assert p["offer"]["expected_repay_days"] == int(np.ceil(7000 / 400))
-    assert "working-capital loan" in p["offer"]["product"] and "credit line" not in p["offer"]["headline"]
+FIT = lambda amount: {"lender_id": "hero_fincorp", "lender_name": "Hero", "apr_pct": 24.0}  # noqa: E731
+
+
+def _plan(**kw):
+    args = {"fc": _fc(), "limit": 60000, "flex_pct": 10, "avg_daily_sales": 4000, "has_active_sanction": False,
+            "nudge_consent": True, "last_nudge_at": None, "now_ist_hour": 12, "today": date(2026, 12, 18), "fit_fn": FIT}
+    args.update(kw)
+    return fe.offer_plan(**args)
+
+
+def test_bridge_offer_right_sized_no_fee_and_worded():
+    p = _plan(fc=_fc(gap=9100, point=4200))
+    o = p["offer"]
+    assert p["show_offer"] and o["product_code"] == "BRIDGE" and o["lender_id"] == "hero_fincorp"
+    assert o["amount_inr"] == 5000 and o["upper_amount_inr"] == 10000          # ceil to ₹1k, no other floor
+    assert o["processing_fee_inr"] == 0 and o["all_in_apr_pct"] == o["apr_pct"] == 24.0
+    assert o["repay_by"] == "2027-01-01" and o["tenure_days"] == 14             # crunch end + 7 days
+    assert o["interest_if_held_to_end_inr"] == round(5000 * 0.24 * 14 / 365, 2)
+    assert "no fee" in o["headline"] and "Repay early free" in o["headline"] and "credit line" not in o["headline"]
     d = p["delivery"]
     assert d["scheduled_at"] == "2026-12-21T10:00:00+05:30" and "soundbox_voice_hi" in d["channels"] and "रुपये" in d["soundbox_voice_hi"]
-    assert fe.offer_plan(_fc(gap=900000), 60000, 10, 4000, False, True, None, 12)["offer"]["amount_inr"] == 60000
+    assert _plan(fc=_fc(gap=900000, point=800000))["offer"]["amount_inr"] == 60000  # capped at the limit
+
+
+def test_principal_never_inflated_for_pricing():
+    seen = []
+    p = _plan(fc=_fc(point=1200, gap=3000), fit_fn=lambda a: seen.append(a) or FIT(a))
+    assert p["offer"]["amount_inr"] == 2000 and seen == [2000]   # priced once, at the expected need
+
+
+def test_no_compliant_lender_withholds_offer():
+    p = _plan(fit_fn=lambda a: None)
+    assert not p["show_offer"] and p["offer"] is None and p["delivery"] is None
+    assert "NO_COMPLIANT_PRICING" in p["suppressed_reasons"]
 
 
 @pytest.mark.parametrize("kw,reason", [
@@ -107,19 +134,16 @@ def test_offer_right_sized_and_worded():
     ({"last_nudge_at": "2026-12-15"}, "FREQUENCY_CAP"),
 ])
 def test_suppression_rules(kw, reason):
-    args = {"fc": _fc(), "limit": 60000, "flex_pct": 10, "avg_daily_sales": 4000, "has_active_sanction": False,
-            "nudge_consent": True, "last_nudge_at": None, "now_ist_hour": 12, "today": date(2026, 12, 18)}
-    args.update(kw)
-    p = fe.offer_plan(**args)
+    p = _plan(**kw)
     assert reason in p["suppressed_reasons"]
     if reason != "FREQUENCY_CAP":
         assert not p["show_offer"]
     else:
-        assert p["delivery"]["channels"] == []
+        assert p["show_offer"] and p["delivery"]["channels"] == []
 
 
 def test_no_nudge_consent_means_in_app_only_and_quiet_hours():
-    p = fe.offer_plan(_fc(), 60000, 10, 4000, False, False, None, 22, today=date(2026, 12, 18))
+    p = _plan(nudge_consent=False, now_ist_hour=22)
     assert p["show_offer"] and p["delivery"]["channels"] == ["in_app"] and p["delivery"]["soundbox_voice_hi"] is None
     assert p["delivery"]["quiet_hours_now"] and p["delivery"]["scheduled_at"].endswith("T10:00:00+05:30")
 
@@ -148,38 +172,50 @@ def test_kfs_prefilled_with_right_sized_amount(consented):
     k = consented.get("/api/kfs/kirana_ramesh/hero_fincorp?amount=30000").json()
     assert k["loan"]["principal_inr"] == 30000 and k["loan"]["processing_fee_inr"] == round(30000 * 0.015 * 1.18, 2)
     assert k["loan"]["annual_percentage_rate_pct"] <= 36
-    # a very small, fast-repaid ticket would breach the all-in cap with a fixed fee: refused, not hidden
-    assert consented.get("/api/kfs/kirana_ramesh/hero_fincorp?amount=7000").status_code == 409
     assert consented.get("/api/kfs/kirana_ramesh/hero_fincorp?amount=7500").status_code == 422
-    assert consented.get("/api/kfs/kirana_ramesh/hero_fincorp?amount=900000").status_code == 422
 
 
-def test_priya_offer_kfs_matches_offer(consented):
+def test_priya_bridge_offer_and_kfs(consented):
     database.cancel_sanctions("electronics_priya")
     a = consented.get("/api/merchant/electronics_priya/analyze").json()
-    po = a["proactive_offer"]
-    assert po["show_offer"] and po["offer"]["amount_inr"] <= a["approved_limit"], (a["decision"], po)
-    # default = the expected gap; the slow-sales gap is the upper option, and both stay within the limit
-    fc = a["forecast"]
-    assert po["offer"]["amount_inr"] < po["offer"]["upper_amount_inr"] <= a["approved_limit"]
-    assert po["offer"]["amount_inr"] >= fc["gap_point_inr"] and po["offer"]["upper_amount_inr"] >= min(fc["gap_p20_inr"], a["approved_limit"])
-    k = consented.get(f"/api/kfs/electronics_priya/{a['priced_lender_id']}?amount={po['offer']['amount_inr']}").json()
-    assert k["loan"]["principal_inr"] == po["offer"]["amount_inr"] and k["loan"]["annual_percentage_rate_pct"] <= 36
+    po, fc = a["proactive_offer"], a["forecast"]
+    assert po["show_offer"], po
+    o = po["offer"]
+    assert o["lender_id"] and o["processing_fee_inr"] == 0
+    assert o["amount_inr"] == min(a["approved_limit"], int(np.ceil(fc["gap_point_inr"] / 1000) * 1000))  # no upsizing
+    assert o["amount_inr"] < o["upper_amount_inr"] <= a["approved_limit"]
+    k = consented.get(f"/api/kfs/electronics_priya/{o['lender_id']}?product=bridge").json()
+    loan = k["loan"]
+    assert loan["principal_inr"] == o["amount_inr"] and loan["processing_fee_inr"] == 0
+    assert loan["annual_percentage_rate_pct"] == o["all_in_apr_pct"] <= 36
+    assert loan["expected_tenure_days"] == o["tenure_days"] and loan["total_interest_inr"] == o["interest_if_held_to_end_inr"]
+    assert "free" in loan["tenure_note"] and k["product"]["code"] == "BRIDGE"
+    up = consented.get(f"/api/kfs/electronics_priya/{o['lender_id']}?product=bridge&amount={o['upper_amount_inr']}").json()
+    assert up["loan"]["principal_inr"] == o["upper_amount_inr"]
+    assert consented.get(f"/api/kfs/electronics_priya/{o['lender_id']}?product=bridge&amount={o['upper_amount_inr'] + 1000}").status_code in (409, 422)
+    other = next(x["lender_id"] for x in a["offers"] if x["eligible"] and x["lender_id"] != o["lender_id"])
+    assert consented.get(f"/api/kfs/electronics_priya/{other}?product=bridge").status_code == 409
+    r = consented.post("/api/kfs/accept", json={"merchant_id": "electronics_priya", "lender_id": o["lender_id"],
+                                                "cooling_off_acknowledged": True, "kfs_sha256": k["kfs_sha256"],
+                                                "product": "bridge"})
+    assert r.status_code == 200 and r.json()["sanction_letter"]["principal_inr"] == o["amount_inr"]
+    database.cancel_sanctions("electronics_priya")
 
 
-
-def test_bridge_option_and_opening_cash_override(consented):
-    p = fe.offer_plan({**_fc(), "crunch_end": "2026-12-25", "gap_point_inr": 4200.0}, 60000, 10, 4000, False, True, None, 12,
-                      today=date(2026, 12, 18), apr_pct=24.0)
-    b = p["offer"]["bridge"]
-    assert b["repay_by"] == "2027-01-01" and b["days"] == 14 and "free" in b["text"]
-    assert b["interest_if_repaid_then_inr"] == round(p["offer"]["amount_inr"] * 0.24 * 14 / 365, 2)
-    assert p["offer"]["amount_inr"] == 5000 and p["offer"]["upper_amount_inr"] == 7000  # MIN_OFFER floor, P20 option
+def test_opening_cash_override_50k_and_200k(consented):
+    database.cancel_sanctions("electronics_priya")
     base = consented.get("/api/merchant/electronics_priya/forecast").json()
     assert base["forecast"]["cash_model"]["opening_cash_source"] == "proxy_net_upi_7d"
+    mid = consented.get("/api/merchant/electronics_priya/forecast?opening_cash=50000").json()
+    po = mid["proactive_offer"]
+    assert mid["forecast"]["cash_model"]["opening_cash_inr"] == 50000
+    if po["offer"] is not None:
+        assert po["offer"]["lender_id"] and po["show_offer"]          # never an offer without a lender
+    else:
+        assert not po["show_offer"]
+    assert mid["forecast"]["gap_point_inr"] <= base["forecast"]["gap_point_inr"]
     rich = consented.get("/api/merchant/electronics_priya/forecast?opening_cash=200000").json()
-    assert rich["forecast"]["cash_model"]["opening_cash_inr"] == 200000 and not rich["forecast"]["crunch_detected"]
-    assert not rich["proactive_offer"]["show_offer"] and "NO_CRUNCH" in rich["proactive_offer"]["suppressed_reasons"]
+    assert not rich["forecast"]["crunch_detected"] and not rich["proactive_offer"]["show_offer"]
     assert consented.get("/api/merchant/electronics_priya/forecast?opening_cash=-5").status_code == 422
 
 

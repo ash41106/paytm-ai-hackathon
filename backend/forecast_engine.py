@@ -40,7 +40,7 @@ MIN_LEAD_DAYS = 4            # crunch must be >= 4 days away: 2-day nudge lead +
 NUDGE_LEAD_DAYS = 2          # send T-2 days before the crunch
 NUDGE_CAP_DAYS = 14          # at most one nudge per merchant per 14 days
 QUIET_START, QUIET_END = 21, 9   # no nudges 21:00-09:00 IST; send at 10:00
-MIN_OFFER, OFFER_STEP = 5000, 1000
+OFFER_STEP = 1000
 SEND_HOUR = 10               # nudges go out at 10:00 IST (outside quiet hours)
 BRIDGE_AFTER_DAYS = 7        # suggested free early repayment: a week after the crunch low point
 
@@ -207,10 +207,13 @@ def forecast_14d(persona_id: str) -> dict[str, Any]:
 def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, has_active_sanction: bool,
                nudge_consent: bool, last_nudge_at: str | None, now_ist_hour: int, today: date | None = None,
                repay_days_fn=None, apr_pct: float | None = None, fit_fn=None) -> dict[str, Any]:
-    """`fit_fn(amount) -> {"lender_id", "flex_pct", "apr_pct"} | None` finds a lender and Flex % whose all-in APR stays
-    within the cap for that amount (a fixed fee on a short loan can breach it). The amount is stepped up by ₹1,000
-    only as far as the slow-sales option; if nothing fits, the offer is suppressed (NO_COMPLIANT_PRICING)."""
-    """Right-sized, right-timed offer and its delivery plan, with every suppression reason."""
+    """Right-sized, right-timed BRIDGE offer and its delivery plan, with every suppression reason.
+
+    Bridge product: principal = the expected gap rounded UP to ₹1,000 (the slow-sales gap is only an upper option),
+    never inflated to fit pricing; tenure = the crunch window (+7 days); NO processing fee, so the all-in APR equals
+    the lender's simple rate and early repayment costs only the interest for the days used.
+    `fit_fn(amount) -> {"lender_id", "lender_name", "apr_pct"} | None` returns the cheapest compliant lender
+    (rate <= the all-in cap); if none, the offer is WITHHELD (show_offer false, NO_COMPLIANT_PRICING)."""
     today = today or (END_DATE + timedelta(days=1))
     reasons = []
     if not fc.get("crunch_detected"):
@@ -223,47 +226,38 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
         reasons.append("TOO_SOON_TO_FUND")
     amount = upper = 0
 
-    def size(g: float) -> int:
-        return int(min(limit, max(MIN_OFFER, np.ceil(g / OFFER_STEP) * OFFER_STEP)))
+    def size(g: float) -> int:  # round UP to ₹1,000, never above the limit; never inflated for pricing
+        return int(min(limit, max(OFFER_STEP, np.ceil(g / OFFER_STEP) * OFFER_STEP)))
     if fc.get("crunch_detected") and limit > 0:
         amount = size(fc.get("gap_point_inr") or fc["crunch_gap_inr"])   # default: the EXPECTED gap
         upper = max(amount, size(fc["crunch_gap_inr"]))                   # option: the slow-sales (P20) gap
-    fit = None
-    min_ticket_note = None
-    if amount and fit_fn:
-        a0 = amount
-        while amount <= upper and (fit := fit_fn(amount)) is None:
-            amount += OFFER_STEP
-        if fit is None:
-            reasons.append("NO_COMPLIANT_PRICING")
-            amount = a0
-        elif amount > a0:
-            min_ticket_note = (f"₹{amount:,} is the smallest amount that keeps the all-in APR within 36% with a fixed "
-                               f"processing fee (expected need ₹{a0:,}).")
-        if fit:
-            flex_pct = fit["flex_pct"]
-            apr_pct = fit.get("apr_pct", apr_pct)
-    if amount and repay_days_fn:  # the Flex engine's own replay (interest + seasonality), same as the KFS
-        repay_days = int(repay_days_fn(amount, flex_pct))
-    else:
-        repay_days = int(np.ceil(amount / (avg_daily_sales * flex_pct / 100))) if amount and avg_daily_sales > 0 else None
     offer = None
     if amount:
-        bridge_end = date.fromisoformat(fc.get("crunch_end") or fc["crunch_start"]) + timedelta(days=BRIDGE_AFTER_DAYS)
-        bridge_days = (bridge_end - today).days
-        offer = {"amount_inr": amount, "upper_amount_inr": upper, "flex_pct": flex_pct, "expected_repay_days": repay_days,
-                 "lender_id": fit["lender_id"] if fit else None, "min_ticket_note": min_ticket_note,
-                 "product": "Pre-approved working-capital loan with Flex-EDI (pay-as-you-earn)",
-                 "headline": f"Get ₹{amount:,} before {fc['crunch_start']}"
-                             + (f" (up to ₹{upper:,} if sales stay slow)" if upper > amount else "")
-                             + f": repaid from {flex_pct:g}% of your daily sales in about {repay_days} days. No sales, no deduction.",
-                 "bridge": {"repay_by": bridge_end.isoformat(), "days": bridge_days,
-                            "interest_if_repaid_then_inr": round(amount * (apr_pct or 0) / 100 * bridge_days / 365, 2) if apr_pct else None,
-                            "processing_fee_inr": fit.get("fee_inr") if fit else None,
-                            "text": f"Only need it for the crunch? Repay early, free, by {bridge_end.isoformat()} "
-                                    f"(~{bridge_days} days): interest only for the days used, no prepayment charge"
-                                    + (f"; the one-time processing fee of ₹{fit['fee_inr']:,.0f} still applies."
-                                       if fit and fit.get("fee_inr") else ".")}}
+        window_end = date.fromisoformat(fc.get("crunch_end") or fc["crunch_start"]) + timedelta(days=BRIDGE_AFTER_DAYS)
+        window_days = max(1, (window_end - today).days)
+        fit = fit_fn(amount) if fit_fn else None
+        if fit is None:
+            reasons.append("NO_COMPLIANT_PRICING")   # withheld: no lender can price the bridge within the cap
+        else:
+            apr = fit["apr_pct"]
+            interest = round(amount * apr / 100 * window_days / 365, 2)
+            interest_up = round(upper * apr / 100 * window_days / 365, 2)
+            offer = {
+                "product_code": "BRIDGE", "lender_id": fit["lender_id"], "lender_name": fit.get("lender_name"),
+                "amount_inr": amount, "upper_amount_inr": upper, "flex_pct": flex_pct,
+                "apr_pct": apr, "all_in_apr_pct": apr, "processing_fee_inr": 0.0,
+                "tenure_days": window_days, "repay_by": window_end.isoformat(),
+                "interest_if_held_to_end_inr": interest, "total_if_held_to_end_inr": round(amount + interest, 2),
+                "upper_interest_if_held_to_end_inr": interest_up,
+                "product": "Bridge working-capital loan: no processing fee, interest only for the days used",
+                "headline": f"Bridge ₹{amount:,} for the crunch"
+                            + (f" (up to ₹{upper:,} if sales stay slow)" if upper > amount else "")
+                            + f": repay by {window_end.isoformat()} ({window_days} days), ₹{interest:,.0f} interest "
+                              f"if you use it all {window_days} days, no fee. Repay early free.",
+                "repayment": (f"{flex_pct:g}% of each day's sales is deducted (no sales, no deduction); repay the rest any "
+                              f"time free. Any balance on {window_end.isoformat()} continues on Flex-EDI at the same "
+                              f"{apr}% with no fee."),
+            }
     delivery = None
     if not reasons and offer:
         send = date.fromisoformat(fc["crunch_start"]) - timedelta(days=NUDGE_LEAD_DAYS)

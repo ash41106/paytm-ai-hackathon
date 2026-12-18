@@ -5,8 +5,9 @@ import type { Kfs, KfsAcceptResult, LenderId, MerchantId } from '../api/types'
 import { Spinner } from './ui'
 import { CostCompare, ScenarioTable, TrustCharter } from './FlexParts'
 
-export default function KfsModal({ merchantId, lenderId, flexPct, amount, onClose, onAccepted }: {
-  merchantId: MerchantId; lenderId: LenderId; flexPct: number | null; amount?: number; onClose: () => void; onAccepted: () => void
+export default function KfsModal({ merchantId, lenderId, flexPct, amount, product = 'flex', onClose, onAccepted }: {
+  merchantId: MerchantId; lenderId: LenderId; flexPct: number | null; amount?: number; product?: 'flex' | 'bridge'
+  onClose: () => void; onAccepted: () => void
 }) {
   const [kfs, setKfs] = useState<Kfs | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -16,8 +17,8 @@ export default function KfsModal({ merchantId, lenderId, flexPct, amount, onClos
   const [lang, setLang] = useState<'en' | 'hi'>('en')
 
   useEffect(() => {
-    api.kfs(merchantId, lenderId, flexPct, lang, amount).then(setKfs).catch((e) => setErr(e instanceof ApiError ? e.message : String(e)))
-  }, [merchantId, lenderId, flexPct, lang, amount])
+    api.kfs(merchantId, lenderId, flexPct, lang, amount, product).then(setKfs).catch((e) => setErr(e instanceof ApiError ? e.message : String(e)))
+  }, [merchantId, lenderId, flexPct, lang, amount, product])
   const L = (k: string, en: string) => kfs?.labels[k] ?? en
   const T = (k: string, en: string) => (lang === 'hi' && kfs?.translations[k]) || en
 
@@ -31,7 +32,7 @@ export default function KfsModal({ merchantId, lenderId, flexPct, amount, onClos
     setBusy(true)
     try {
       if (!kfs) return
-      setDone(await api.acceptKfs(merchantId, lenderId, flexPct, ack, kfs.kfs_sha256, amount))
+      setDone(await api.acceptKfs(merchantId, lenderId, product === 'bridge' ? null : flexPct, ack, kfs.kfs_sha256, amount, product))
       onAccepted()
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : String(e))

@@ -21,6 +21,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
   const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
   const [offerAmount, setOfferAmount] = useState<number | undefined>(undefined)
   const [offerPct, setOfferPct] = useState<number | null>(null)
+  const [bridge, setBridge] = useState(false)
   const eligibleOffers = a.offers.filter((o) => o.eligible)
   const [lenderId, setLenderId] = useState<LenderId | null>(a.priced_lender_id)
   const lender = eligibleOffers.find((o) => o.lender_id === lenderId) ?? eligibleOffers[0]
@@ -142,7 +143,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
                   <div className="mt-1">KFS {a.active_sanction.kfs_id} · cooling-off until the end of {a.active_sanction.cooling_off_ends} · first deduction {a.active_sanction.first_deduction_on}</div>
                   <div className="mt-1 text-xs">New offers are hidden while this loan is active (one active sanction per merchant).</div>
                 </div>
-              ) : a.offers.map((o) => <OfferCard key={o.lender_id} o={o} onView={() => { pickLender(o.lender_id); setOfferAmount(undefined); setKfsLender(o.lender_id) }} />)}
+              ) : a.offers.map((o) => <OfferCard key={o.lender_id} o={o} onView={() => { pickLender(o.lender_id); setOfferAmount(undefined); setBridge(false); setKfsLender(o.lender_id) }} />)}
             </div>
           </Card>
         </div>
@@ -150,7 +151,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
         <div className="space-y-5 lg:col-span-2">
           {!rejected && !a.active_sanction && a.forecast.crunch_detected && (
             <ProactiveOfferCard merchantId={merchantId} initial={a.proactive_offer} forecast={a.forecast}
-              onView={(amount, lenderId, pct) => { setOfferAmount(amount); setOfferPct(pct); setKfsLender(lenderId) }} />
+              onView={(amount, lenderId) => { setOfferAmount(amount); setOfferPct(null); setBridge(true); setKfsLender(lenderId) }} />
           )}
 
           <Card title={fraudReject ? 'Path to a fresh review' : rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
@@ -199,7 +200,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
       </div>
 
       {kfsLender && (
-        <KfsModal merchantId={merchantId} lenderId={kfsLender} amount={offerAmount}
+        <KfsModal merchantId={merchantId} lenderId={kfsLender} amount={offerAmount} product={bridge ? 'bridge' : 'flex'}
           flexPct={offerAmount ? offerPct : Math.min(flexPct, eligibleOffers.find((o) => o.lender_id === kfsLender)?.max_flex_pct ?? 15)}
           onClose={() => setKfsLender(null)} onAccepted={onAccepted} />
       )}
