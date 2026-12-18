@@ -96,7 +96,7 @@ def test_offer_right_sized_and_worded():
     assert p["offer"]["expected_repay_days"] == int(np.ceil(7000 / 400))
     assert "working-capital loan" in p["offer"]["product"] and "credit line" not in p["offer"]["headline"]
     d = p["delivery"]
-    assert d["send_on"] == "2026-12-21" and "soundbox_voice_hi" in d["channels"] and "रुपये" in d["soundbox_voice_hi"]
+    assert d["scheduled_at"] == "2026-12-21T10:00:00+05:30" and "soundbox_voice_hi" in d["channels"] and "रुपये" in d["soundbox_voice_hi"]
     assert fe.offer_plan(_fc(gap=900000), 60000, 10, 4000, False, True, None, 12)["offer"]["amount_inr"] == 60000
 
 
@@ -121,7 +121,7 @@ def test_suppression_rules(kw, reason):
 def test_no_nudge_consent_means_in_app_only_and_quiet_hours():
     p = fe.offer_plan(_fc(), 60000, 10, 4000, False, False, None, 22, today=date(2026, 12, 18))
     assert p["show_offer"] and p["delivery"]["channels"] == ["in_app"] and p["delivery"]["soundbox_voice_hi"] is None
-    assert p["delivery"]["deferred_for_quiet_hours"] and p["delivery"]["send_time_ist"] == "10:00"
+    assert p["delivery"]["quiet_hours_now"] and p["delivery"]["scheduled_at"].endswith("T10:00:00+05:30")
 
 
 def test_endpoints_backtest_consent_and_schedule(consented):
@@ -159,5 +159,38 @@ def test_priya_offer_kfs_matches_offer(consented):
     a = consented.get("/api/merchant/electronics_priya/analyze").json()
     po = a["proactive_offer"]
     assert po["show_offer"] and po["offer"]["amount_inr"] <= a["approved_limit"], (a["decision"], po)
+    # default = the expected gap; the slow-sales gap is the upper option, and both stay within the limit
+    fc = a["forecast"]
+    assert po["offer"]["amount_inr"] < po["offer"]["upper_amount_inr"] <= a["approved_limit"]
+    assert po["offer"]["amount_inr"] >= fc["gap_point_inr"] and po["offer"]["upper_amount_inr"] >= min(fc["gap_p20_inr"], a["approved_limit"])
     k = consented.get(f"/api/kfs/electronics_priya/{a['priced_lender_id']}?amount={po['offer']['amount_inr']}").json()
     assert k["loan"]["principal_inr"] == po["offer"]["amount_inr"] and k["loan"]["annual_percentage_rate_pct"] <= 36
+
+
+
+def test_bridge_option_and_opening_cash_override(consented):
+    p = fe.offer_plan({**_fc(), "crunch_end": "2026-12-25", "gap_point_inr": 4200.0}, 60000, 10, 4000, False, True, None, 12,
+                      today=date(2026, 12, 18), apr_pct=24.0)
+    b = p["offer"]["bridge"]
+    assert b["repay_by"] == "2027-01-01" and b["days"] == 14 and "free" in b["text"]
+    assert b["interest_if_repaid_then_inr"] == round(p["offer"]["amount_inr"] * 0.24 * 14 / 365, 2)
+    assert p["offer"]["amount_inr"] == 5000 and p["offer"]["upper_amount_inr"] == 7000  # MIN_OFFER floor, P20 option
+    base = consented.get("/api/merchant/electronics_priya/forecast").json()
+    assert base["forecast"]["cash_model"]["opening_cash_source"] == "proxy_net_upi_7d"
+    rich = consented.get("/api/merchant/electronics_priya/forecast?opening_cash=200000").json()
+    assert rich["forecast"]["cash_model"]["opening_cash_inr"] == 200000 and not rich["forecast"]["crunch_detected"]
+    assert not rich["proactive_offer"]["show_offer"] and "NO_CRUNCH" in rich["proactive_offer"]["suppressed_reasons"]
+    assert consented.get("/api/merchant/electronics_priya/forecast?opening_cash=-5").status_code == 422
+
+
+def test_nudge_outcomes_and_precision(consented):
+    rep0 = consented.get("/api/risk/nudges", headers=RISK).json()
+    assert consented.get("/api/risk/nudges").status_code == 403
+    assert consented.post("/api/risk/nudges/999999/outcome", json={"crunch_happened": True}, headers=RISK).status_code == 404
+    if rep0["nudges"]:
+        nid = rep0["nudges"][0]["id"]
+        consented.post(f"/api/risk/nudges/{nid}/outcome", json={"crunch_happened": True}, headers=RISK)
+        rep = consented.get("/api/risk/nudges", headers=RISK).json()
+        assert rep["judged"] >= 1 and rep["crunch_precision"] is not None
+        row = next(r for r in rep["nudges"] if r["id"] == nid)
+        assert row["crunch_happened"] == 1

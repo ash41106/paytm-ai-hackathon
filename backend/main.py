@@ -369,6 +369,8 @@ def kfs_accept(body: KfsAccept):
                "cooling_off_ends": kfs["cooling_off"]["ends_on"],
                "first_deduction_on": kfs["cooling_off"]["first_deduction_on"], "sanction_letter": letter}
     rec, created = db.create_sanction(body.merchant_id, body.lender_id, kfs["kfs_id"], kfs["kfs_sha256"], payload)
+    if created:
+        db.mark_take_up(body.merchant_id)  # nudge outcome label: taken up
     if not created:  # lost a race with a concurrent accept
         return {**rec, "idempotent_replay": True, "message": f"You already have an active sanction ({rec['sanction_id']})."}
     did = db.append_audit("KFS_ACCEPTED", subject, model_version=kfs_engine.KFS_VERSION,
@@ -486,15 +488,38 @@ def risk_fraud_graph(merchant_id: MerchantId, role: str = Depends(require_role("
     return analyze_fraud(merchant_id)
 
 
-def _offer_plan(mid: str, uw: dict, sim: dict) -> dict:
+def _fit_fn(mid: str, uw: dict):
+    """For a right-sized amount: the cheapest eligible lender and the highest Flex % (<= its calibrated default) whose
+    all-in APR with the lender's FIXED fee stays within the cap."""
+    hist = _settlements(mid)
+    offers = [o for o in kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
+                                               uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
+                                               plan_for=_plan_fn(mid), under_review=bool(uw["fraud"].get("refer_for_review")))
+              if o["eligible"]]
+
+    def fit(amount: int):
+        for o in offers:  # already sorted by all-in APR
+            fee = round(amount * o["processing_fee_pct"] / 100 * 1.18, 2)
+            pct = flex_edi_engine.calibrate_flex_pct(hist, amount, o["apr_pct"])
+            while pct >= flex_edi_engine.FLEX_MIN:
+                q = flex_edi_engine.plan(hist, amount, o["apr_pct"], pct)
+                if kfs_engine.all_in_apr(amount, q["interest"], fee, q["expected_days"]) <= kfs_engine.APR_CAP_ALL_IN:
+                    return {"lender_id": o["lender_id"], "flex_pct": pct, "apr_pct": o["apr_pct"], "fee_inr": fee}
+                pct -= flex_edi_engine.FLEX_STEP
+        return None
+    return fit
+
+
+def _offer_plan(mid: str, uw: dict, sim: dict, fc: dict | None = None) -> dict:
     from datetime import datetime, timezone
     hour_ist = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).hour
     s = _settlements(mid)
     apr = sim["inputs"]["apr_pct"]
-    return forecast_engine.offer_plan(forecast_14d(mid), uw["limit"], sim["inputs"]["flex_pct"],
+    return forecast_engine.offer_plan(fc or forecast_14d(mid), uw["limit"], sim["inputs"]["flex_pct"],
                                       sum(s) / len(s) if s else 0.0, db.active_sanction(mid) is not None,
                                       db.nudge_consent_status(mid)["granted"], db.last_nudge(mid), hour_ist,
-                                      repay_days_fn=lambda amt, pct: flex_edi_engine.plan(s, amt, apr, pct)["expected_days"])
+                                      repay_days_fn=lambda amt, pct: flex_edi_engine.plan(s, amt, apr, pct)["expected_days"],
+                                      apr_pct=apr, fit_fn=_fit_fn(mid, uw))
 
 
 class NudgeConsent(Strict):
@@ -510,6 +535,41 @@ def nudge_consent(body: NudgeConsent):
 @app.get("/api/consent/nudge/{subject_id}")
 def nudge_consent_get(subject_id: MerchantId):
     return db.nudge_consent_status(subject_id)
+
+
+@app.get("/api/merchant/{merchant_id}/forecast")
+def merchant_forecast(merchant_id: MerchantId, opening_cash: Optional[float] = Query(None, ge=0, le=10_000_000)):
+    """Recompute the crunch and the offer with the merchant's own bank balance (or an Account Aggregator balance)."""
+    require_consent(merchant_id)
+    daily = daily_settlements(merchant_id)
+    import pandas as pd
+    s = pd.Series(daily.values, index=pd.to_datetime(daily.index))
+    fc = forecast_engine.forecast_from(s, get_transactions(merchant_id), PERSONAS[merchant_id]["upi"], opening_cash=opening_cash)
+    uw = _underwrite(merchant_id)
+    offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
+                                   uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
+                                   plan_for=_plan_fn(merchant_id), under_review=bool(uw["fraud"].get("refer_for_review")))
+    priced = next((o for o in offers if o["eligible"] and "Lowest all-in APR" in o["badges"]), None)
+    sim = _flex(merchant_id, uw, principal=priced["principal"], apr=priced["apr_pct"]) if priced else _flex(merchant_id, uw)
+    return {"forecast": fc, "proactive_offer": _offer_plan(merchant_id, uw, sim, fc)}
+
+
+class NudgeOutcome(Strict):
+    taken_up: Optional[bool] = None
+    crunch_happened: Optional[bool] = None
+
+
+@app.post("/api/risk/nudges/{nudge_id}/outcome")
+def nudge_outcome(nudge_id: int, body: NudgeOutcome, role: str = Depends(require_role("RISK_OFFICER"))):
+    try:
+        return db.record_nudge_outcome(nudge_id, body.taken_up, body.crunch_happened)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Unknown nudge {nudge_id}")
+
+
+@app.get("/api/risk/nudges")
+def nudges_report(role: str = Depends(require_role("RISK_OFFICER"))):
+    return db.nudge_report()
 
 
 @app.get("/api/forecast/{merchant_id}/backtest")
@@ -529,12 +589,12 @@ def nudge_schedule(merchant_id: MerchantId, role: str = Depends(require_role("RI
     created = False
     d = plan["delivery"]
     if plan["show_offer"] and d and d["channels"]:
-        created = db.schedule_nudge(merchant_id, forecast_14d(merchant_id)["crunch_start"], d["send_on"], d["channels"],
+        created = db.schedule_nudge(merchant_id, forecast_14d(merchant_id)["crunch_start"], d["scheduled_at"], d["channels"],
                                     plan["offer"]["amount_inr"])
         if created:
             db.append_audit("NUDGE_SCHEDULED", mask_upi(PERSONAS[merchant_id]["upi"]), decision="NUDGE",
                             reason_codes=[plan["offer"]["headline"]],
-                            details={"send_on": d["send_on"], "channels": d["channels"], "amount": plan["offer"]["amount_inr"]})
+                            details={"send_on": d["scheduled_at"], "channels": d["channels"], "amount": plan["offer"]["amount_inr"]})
     return {**plan, "scheduled": created}
 
 

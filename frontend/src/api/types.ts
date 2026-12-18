@@ -136,13 +136,18 @@ export interface Forecast {
   baseline_daily: number
   crunch_detected: boolean
   crunch_gap_inr: number
+  gap_point_inr?: number
+  gap_p20_inr?: number
   crunch_start: string | null
   crunch_end: string | null
   crunch_in_days: number | null
   committed_outflows: { date: string; payee_masked: string; amount: number; cadence: string }[]
   festivals_in_horizon: string[]
   festival_uplift?: number
-  cash_model: { opening_cash_proxy_inr: number; min_buffer_inr: number; balance_path: number[]; note: string } | null
+  cash_model: {
+    opening_cash_inr: number; opening_cash_source: 'merchant_entered' | 'proxy_net_upi_7d'; opening_cash_proxy_inr: number
+    min_buffer_inr: number; balance_path: number[]; balance_path_expected: number[]; note: string
+  } | null
   backtest: { origins: number; horizon_days?: number; wape_pct: number | null; q10: number; q20: number; q90: number; coverage_p10_p90_pct: number | null } | null
   message: string
   method: string
@@ -151,9 +156,13 @@ export interface Forecast {
 export interface ProactiveOffer {
   show_offer: boolean
   suppressed_reasons: string[]
-  offer: { amount_inr: number; flex_pct: number; expected_repay_days: number | null; product: string; headline: string } | null
+  offer: {
+    amount_inr: number; upper_amount_inr: number; flex_pct: number; expected_repay_days: number | null
+    lender_id: LenderId | null; min_ticket_note: string | null; product: string; headline: string
+    bridge: { repay_by: string; days: number; interest_if_repaid_then_inr: number | null; processing_fee_inr: number | null; text: string }
+  } | null
   delivery: {
-    send_on: string; send_time_ist: string; quiet_hours_ist: string; deferred_for_quiet_hours: boolean; channels: string[]
+    scheduled_at: string; quiet_hours_ist: string; quiet_hours_now: boolean; channels: string[]
     in_app_text: string; soundbox_voice_hi: string | null; opt_out: string; frequency_cap: string
   } | null
   min_lead_days: number
@@ -530,3 +539,8 @@ export interface ReviewCase {
   outcome: 'CLEAR' | 'DECLINE' | null; note: string | null; reviewer: string | null; resolved_at: string | null
 }
 export interface ReviewQueue { sla_working_days: number; open: number; sla_breached_open: number; cases: ReviewCase[] }
+
+export interface NudgeReport {
+  nudges: { id: number; merchant_id: string; crunch_start: string; send_on: string; channels: string; amount_inr: number; taken_up: number | null; crunch_happened: number | null }[]
+  sent: number; take_up_rate: number | null; crunch_precision: number | null; judged: number; definition: string
+}

@@ -122,6 +122,12 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             UNIQUE (merchant_id, crunch_start)
         );
+        CREATE TABLE IF NOT EXISTS nudge_outcomes (
+            nudge_id INTEGER PRIMARY KEY REFERENCES nudges(id),
+            taken_up INTEGER,
+            crunch_happened INTEGER,
+            updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -466,3 +472,41 @@ def schedule_nudge(merchant_id: str, crunch_start: str, send_on: str, channels: 
         cur = c.execute("INSERT OR IGNORE INTO nudges (merchant_id, crunch_start, send_on, channels, amount_inr, created_at) "
                         "VALUES (?,?,?,?,?,?)", (merchant_id, crunch_start, send_on, json.dumps(channels), amount, _now().isoformat()))
         return cur.rowcount == 1
+
+
+def record_nudge_outcome(nudge_id: int, taken_up: bool | None = None, crunch_happened: bool | None = None) -> dict[str, Any]:
+    """Outcome labels per nudge: did the merchant take the loan, and did the predicted crunch actually happen."""
+    with _lock, _conn() as c:
+        if c.execute("SELECT 1 FROM nudges WHERE id = ?", (nudge_id,)).fetchone() is None:
+            raise KeyError(f"nudge {nudge_id}")
+        cur = c.execute("SELECT taken_up, crunch_happened FROM nudge_outcomes WHERE nudge_id = ?", (nudge_id,)).fetchone()
+        t = int(taken_up) if taken_up is not None else (cur["taken_up"] if cur else None)
+        h = int(crunch_happened) if crunch_happened is not None else (cur["crunch_happened"] if cur else None)
+        c.execute("INSERT OR REPLACE INTO nudge_outcomes (nudge_id, taken_up, crunch_happened, updated_at) VALUES (?,?,?,?)",
+                  (nudge_id, t, h, _now().isoformat()))
+    return {"nudge_id": nudge_id, "taken_up": t, "crunch_happened": h}
+
+
+def mark_take_up(merchant_id: str, within_days: int = 14) -> int | None:
+    """On a KFS accept, the latest nudge for the merchant in the last `within_days` counts as taken up."""
+    with _lock, _conn() as c:
+        r = c.execute("SELECT id, created_at FROM nudges WHERE merchant_id = ? ORDER BY id DESC LIMIT 1", (merchant_id,)).fetchone()
+    if not r or (_now() - datetime.fromisoformat(r["created_at"])).days > within_days:
+        return None
+    record_nudge_outcome(r["id"], taken_up=True)
+    return r["id"]
+
+
+def nudge_report(limit: int = 100) -> dict[str, Any]:
+    with _lock, _conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT n.id, n.merchant_id, n.crunch_start, n.send_on, n.channels, n.amount_inr, o.taken_up, o.crunch_happened "
+            "FROM nudges n LEFT JOIN nudge_outcomes o ON o.nudge_id = n.id ORDER BY n.id DESC LIMIT ?", (limit,)).fetchall()]
+    judged = [r for r in rows if r["crunch_happened"] is not None]
+    taken = [r for r in rows if r["taken_up"] is not None]
+    return {"nudges": rows, "sent": len(rows),
+            "take_up_rate": round(sum(r["taken_up"] for r in taken) / len(rows), 3) if rows else None,
+            "crunch_precision": round(sum(r["crunch_happened"] for r in judged) / len(judged), 3) if judged else None,
+            "judged": len(judged),
+            "definition": "take-up = accepted a KFS within 14 days of the nudge; precision = share of judged nudges whose "
+                          "predicted crunch actually happened (balance went below zero)."}

@@ -5,7 +5,7 @@ import {
 } from 'recharts'
 import { AlertOctagon, BarChart3, Database, GitFork, Link2, ShieldAlert, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
 import { api, ApiError, inr, inrShort, pct } from '../api/client'
-import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, MerchantId, ReviewQueue, Role } from '../api/types'
+import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, MerchantId, NudgeReport, ReviewQueue, Role } from '../api/types'
 import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
 import FraudGraphCanvas from './FraudGraphCanvas'
 import { CostCompare, MaxTenureWarning } from './FlexParts'
@@ -397,6 +397,19 @@ function ReviewQueuePanel({ tick, onResolved }: { tick: number; onResolved: () =
         </table>
       )}
       <div className="mt-2 text-[11px] text-slate-400">Outcomes are stored as labels for validating the fraud-graph weights (roadmap: precision/recall, REFER-rate drift).</div>
+      <NudgeOutcomes tick={tick} />
     </Card>
+  )
+}
+
+function NudgeOutcomes({ tick }: { tick: number }) {
+  const [r, setR] = useState<NudgeReport | null>(null)
+  useEffect(() => { api.nudgeReport().then(setR).catch(() => setR(null)) }, [tick])
+  if (!r) return null
+  return (
+    <div data-testid="nudge-outcomes" className="mt-3 border-t border-slate-100 pt-2 text-xs text-slate-600" title={r.definition}>
+      Proactive-offer nudges: {r.sent} scheduled · take-up {r.take_up_rate === null ? 'n/a' : `${(r.take_up_rate * 100).toFixed(0)}%`}
+      {' '}· crunch precision {r.crunch_precision === null ? 'n/a (no judged outcomes yet)' : `${(r.crunch_precision * 100).toFixed(0)}% of ${r.judged} judged`}
+    </div>
   )
 }

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  BadgeCheck, Ban, Building2, CalendarClock, Gauge, Lightbulb, Repeat, Sparkles, TrendingDown, Wallet,
+  BadgeCheck, Ban, Building2, CalendarClock, Gauge, Lightbulb, Repeat, Sparkles, Wallet,
 } from 'lucide-react'
 import { api, ApiError, inr, inrShort, pct } from '../api/client'
 import type { Analysis, FlexSim, LenderId, MerchantId, Offer } from '../api/types'
 import { Badge, Card, Kpi, ScoreGauge } from './ui'
 import KfsModal from './KfsModal'
+import ProactiveOfferCard from './ProactiveOfferCard'
 import { CostCompare, MaxTenureWarning, TrustCharter } from './FlexParts'
 
 export default function MerchantView({ analysis, merchantId, onAccepted }: {
@@ -19,6 +20,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
   const [sim, setSim] = useState<FlexSim>(a.flex_edi)
   const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
   const [offerAmount, setOfferAmount] = useState<number | undefined>(undefined)
+  const [offerPct, setOfferPct] = useState<number | null>(null)
   const eligibleOffers = a.offers.filter((o) => o.eligible)
   const [lenderId, setLenderId] = useState<LenderId | null>(a.priced_lender_id)
   const lender = eligibleOffers.find((o) => o.lender_id === lenderId) ?? eligibleOffers[0]
@@ -146,29 +148,9 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
         </div>
 
         <div className="space-y-5 lg:col-span-2">
-          {a.proactive_offer.show_offer && a.proactive_offer.offer && lender && (
-            <div data-testid="proactive-offer" className="card border-warn/40 bg-amber-50/70 p-4">
-              <div className="flex items-start gap-3">
-                <TrendingDown className="mt-0.5 h-5 w-5 text-warn" />
-                <div>
-                  <div className="text-sm font-semibold text-amber-900">Cash-flow heads-up</div>
-                  <div className="text-sm text-amber-800">{a.forecast.message}</div>
-                  <div className="mt-2 text-sm font-semibold text-navy">{a.proactive_offer.offer.headline}</div>
-                  <div className="mt-0.5 text-[11px] text-slate-500">{a.proactive_offer.offer.product} · {lender.lender_name}</div>
-                  <button onClick={() => { setOfferAmount(a.proactive_offer.offer!.amount_inr); setKfsLender(lender.lender_id) }}
-                    className="mt-2 rounded-lg bg-navy px-3 py-1.5 text-xs font-semibold text-white">
-                    View KFS for {inr(a.proactive_offer.offer.amount_inr)}
-                  </button>
-                  {a.proactive_offer.delivery && (
-                    <div className="mt-2 text-[11px] text-slate-500">
-                      Nudge: {a.proactive_offer.delivery.channels.join(' + ') || 'muted (frequency cap)'} on {a.proactive_offer.delivery.send_on} at {a.proactive_offer.delivery.send_time_ist} IST
-                      · quiet hours {a.proactive_offer.delivery.quiet_hours_ist} · {a.proactive_offer.delivery.frequency_cap}
-                      {a.proactive_offer.delivery.soundbox_voice_hi && <div className="mt-0.5 italic">Soundbox: “{a.proactive_offer.delivery.soundbox_voice_hi}”</div>}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+          {!rejected && !a.active_sanction && a.forecast.crunch_detected && (
+            <ProactiveOfferCard merchantId={merchantId} initial={a.proactive_offer} forecast={a.forecast}
+              onView={(amount, lenderId, pct) => { setOfferAmount(amount); setOfferPct(pct); setKfsLender(lenderId) }} />
           )}
 
           <Card title={fraudReject ? 'Path to a fresh review' : rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
@@ -218,7 +200,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
 
       {kfsLender && (
         <KfsModal merchantId={merchantId} lenderId={kfsLender} amount={offerAmount}
-          flexPct={offerAmount ? null : Math.min(flexPct, eligibleOffers.find((o) => o.lender_id === kfsLender)?.max_flex_pct ?? 15)}
+          flexPct={offerAmount ? offerPct : Math.min(flexPct, eligibleOffers.find((o) => o.lender_id === kfsLender)?.max_flex_pct ?? 15)}
           onClose={() => setKfsLender(null)} onAccepted={onAccepted} />
       )}
     </div>
