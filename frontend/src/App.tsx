@@ -164,7 +164,7 @@ export default function App() {
         {needsMerchantData && error && <ErrorBox error={error} />}
 
         {tab === 'merchant' && consent?.active && analysis && (
-          <MerchantView analysis={analysis} merchantId={merchant} onAccepted={() => setAuditTick((t) => t + 1)} />
+          <MerchantView analysis={analysis} merchantId={merchant} onAccepted={() => { setAuditTick((t) => t + 1); void load(merchant); }} />
         )}
         {tab === 'risk' && consent?.active && analysis && (
           <RiskUnderwriterView analysis={analysis} merchantId={merchant} role={role} auditTick={auditTick}
