@@ -5,11 +5,11 @@ import type { CheckoutAcceptResult, CheckoutCategory, CheckoutOffer, CheckoutPre
 import { Badge, Card, ErrorBox } from './ui'
 
 // The only frontend constants: the bill presets the user is trying to pay. Balance, line and every number come from the API.
-const BILLS: { cat: CheckoutCategory; amount: number; title: string; sub: string; icon: typeof Zap }[] = [
-  { cat: 'Electricity Bill', amount: 12000, title: 'BESCOM Electricity', sub: 'Urgent: disconnection notice, due today', icon: Zap },
-  { cat: 'Flight Booking', amount: 15500, title: 'BLR → DEL · IndiGo 6E-2134', sub: 'Family emergency travel, departs tonight', icon: Plane },
-  { cat: 'Hospital', amount: 20000, title: 'Manipal Hospital Deposit', sub: 'Emergency admission advance', icon: Hospital },
-  { cat: 'Electricity Bill', amount: 1850, title: 'BESCOM · regular month', sub: 'Routine bill, balance is enough', icon: Zap },
+const BILLS: { cat: CheckoutCategory; amount: number; title: string; tile: string; hint: string; sub: string; icon: typeof Zap }[] = [
+  { cat: 'Electricity Bill', amount: 12000, title: 'BESCOM Electricity', tile: 'BESCOM disconnection notice', hint: 'shortfall → credit', sub: 'Urgent: disconnection notice, due today', icon: Zap },
+  { cat: 'Flight Booking', amount: 15500, title: 'BLR → DEL · IndiGo 6E-2134', tile: 'Emergency flight BLR → DEL', hint: 'tests exposure after step 1', sub: 'Family emergency travel, departs tonight', icon: Plane },
+  { cat: 'Hospital', amount: 20000, title: 'Manipal Hospital Deposit', tile: 'Hospital admission deposit', hint: 'tests the line cap', sub: 'Emergency admission advance', icon: Hospital },
+  { cat: 'Electricity Bill', amount: 1850, title: 'BESCOM · routine monthly bill', tile: 'Routine BESCOM bill', hint: 'covered by balance · no credit', sub: 'Routine bill, balance is enough', icon: Zap },
 ]
 
 const KFS_LABELS: Record<string, string> = {
@@ -21,9 +21,8 @@ const KFS_LABELS: Record<string, string> = {
 const fmtKfs = (k: string, v: string | number) =>
   typeof v === 'number' ? (k.endsWith('_pct') ? `${v}%` : inr(v, 2)) : v
 
-export default function CheckoutCreditView() {
+export default function CheckoutCreditView({ consent, onConsent }: { consent: ConsentStatus | null; onConsent: (c: ConsentStatus) => void }) {
   const [sel, setSel] = useState(0)
-  const [consent, setConsent] = useState<ConsentStatus | null>(null)
   const [pre, setPre] = useState<CheckoutPreapproved | null>(null)
   const [res, setRes] = useState<CheckoutResult | null>(null)
   const [split, setSplit] = useState(3)
@@ -39,8 +38,7 @@ export default function CheckoutCreditView() {
 
   const loadPre = useCallback(() => api.checkoutPreapproved().then(setPre).catch((e) => setErr(e instanceof ApiError ? e.message : String(e))), [])
 
-  useEffect(() => { api.consent('consumer_arjun').then(setConsent).catch(() => undefined) }, [])
-  useEffect(() => { if (consent?.active) loadPre() }, [consent?.active, loadPre])
+  useEffect(() => { if (consent?.active) loadPre(); else { setPre(null); setRes(null) } }, [consent?.active, loadPre])
 
   // Proactive: as soon as the checkout opens (or the bill changes) and the line is known, the offer is fetched. No "apply" tap.
   useEffect(() => {
@@ -55,7 +53,7 @@ export default function CheckoutCreditView() {
   }, [sel, split, consent?.active, pre, bill.cat, bill.amount])
 
   const pick = (i: number) => { setSel(i); setSplit(3); setLoan(null); idemKey.current = '' }
-  const grant = async () => setConsent(await api.toggleConsent('consumer_arjun', 'grant'))
+  const grant = async () => onConsent(await api.toggleConsent('consumer_arjun', 'grant'))
   const offer: CheckoutOffer | null = res?.offer ?? null
 
   const accept = async () => {
@@ -103,6 +101,13 @@ export default function CheckoutCreditView() {
           ) : null}
 
           {err && <ErrorBox error={err} />}
+
+          {pre && pre.exposure.open_loans > 0 && !loan && res && res.decision !== 'NOT_NEEDED' && (
+            <div data-testid="exposure-banner" className="rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-900 ring-1 ring-amber-200">
+              Evaluated against {pre.exposure.open_loans} open loan{pre.exposure.open_loans > 1 ? 's' : ''} · EMI {inr(pre.exposure.existing_monthly_emi_inr, 0)}/mo ·
+              line used {inr(pre.exposure.outstanding_principal_inr)}/{inr(pre.credit_line_inr)}. <b>Reset demo</b> to start fresh.
+            </div>
+          )}
 
           {loan ? (
             <div data-testid="sanctioned" className="rounded-2xl bg-emerald-50 p-5 text-center">
@@ -168,6 +173,11 @@ export default function CheckoutCreditView() {
           ) : res?.decision === 'DECLINED' ? (
             <div data-testid="declined" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">
               <div className="font-semibold"><XCircle className="mr-1 inline h-4 w-4" /> Not approved for {inr(res.shortfall_inr)} right now</div>
+              {res.exposure.open_loans > 0 && 'affordability_ratio' in res.signals && (
+                <div data-testid="responsible" className="mt-1 text-xs font-medium">
+                  Responsible lending: declining protects Arjun. With his open loan, EMIs would reach {(res.signals.affordability_ratio * 100).toFixed(0)}% of disposable income (limit 40%).
+                </div>
+              )}
               <ul className="mt-1 list-disc pl-5 text-xs">{res.reasons.map((r) => <li key={r}>{r}</li>)}</ul>
               {res.counter_offer && (
                 <div className="mt-3 rounded-lg bg-white p-3 text-xs text-slate-700">
@@ -199,14 +209,17 @@ export default function CheckoutCreditView() {
           </p>
           <p className="text-xs text-slate-500">Underwritten in real time from 90 days of UPI salary credits and bill payments (due date vs paid date). No bureau pull, no forms; credit only covers the shortfall.</p>
         </div>
+        <div className="text-xs text-slate-500">Demo order: <b>1</b> pay with credit → <b>2</b> the next bill is judged against that open loan → <b>3</b> the line cap → <b>4</b> no shortfall, no credit.</div>
         <div className="grid gap-3 md:grid-cols-4">
           {BILLS.map((b, i) => (
             <button key={b.title} onClick={() => pick(i)} data-testid={`bill-${i}`}
               className={`card flex items-center gap-3 p-4 text-left transition ${sel === i ? 'ring-2 ring-cyan' : 'hover:ring-1 hover:ring-slate-300'}`}>
-              <b.icon className="h-6 w-6 shrink-0 text-navy" />
+              <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-navy text-xs font-bold text-white">{i + 1}</span>
+              <b.icon className="h-5 w-5 shrink-0 text-navy" />
               <div>
-                <div className="text-sm font-semibold text-navy">{b.title.split(' ·')[0]}</div>
+                <div className="text-sm font-semibold text-navy">{b.tile}</div>
                 <div className="num text-lg font-bold">{inr(b.amount)}</div>
+                <div className="text-[10px] text-slate-500">{b.hint}</div>
               </div>
             </button>
           ))}

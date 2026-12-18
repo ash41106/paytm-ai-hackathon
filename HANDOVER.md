@@ -11,7 +11,7 @@
 | Area | Status |
 |---|---|
 | Spec / requirements | ✅ Final (section 2 is kept for reference) |
-| Backend (FastAPI, 11 modules) | ✅ Done and verified (27/27 API smoke checks pass) |
+| Backend (FastAPI, 11 modules) | ✅ Done and verified (27/27 API smoke checks pass; Checkout UI e2e `frontend/e2e/checkout.e2e.mjs` 18/18) |
 | Frontend (React + Vite + TS, 4 tabs) | ✅ Done; `npm run build` gives 0 TS errors |
 | Browser E2E (all personas and tabs) | ✅ 0 console errors; personas render correctly, including on rapid switching |
 | README (Mermaid), start.bat, start.sh | ✅ Done |
@@ -79,7 +79,7 @@
 | GET | `/api/checkout/preapproved?user_id=` | consent required. Pre-approved line, free headroom, open loans, balance, latency (the UI calls it automatically) |
 | POST | `/api/checkout/evaluate` | `consumer_arjun` only; consent required. `{merchant_category, checkout_amount, n_instalments 3–6}` → APPROVED / DECLINED (+reasons, counter_offer) / NOT_NEEDED |
 | POST | `/api/checkout/accept` | consent required; `kfs_acknowledged=true` else 422; re-decides atomically against open loans (409 with reasons/counter-offer if no longer eligible); creates the loan, audit `CHECKOUT_CREDIT_SANCTIONED` with consent hash; optional `idempotency_key` |
-| POST | `/api/checkout/reset` | demo reset: removes the user's checkout loans (audited as `CHECKOUT_DEMO_RESET`) |
+| POST | `/api/checkout/reset` | demo reset of the user's checkout loans. **RISK_OFFICER** only, or any role when the server runs with `PULSE_DEMO_MODE=1` and the user has active consent; otherwise 403. Audited as `CHECKOUT_DEMO_RESET` with the role (the UI button sends `X-Role: RISK_OFFICER`) |
 | POST | `/api/economics/simulate` | strict ranges |
 | GET | `/api/risk/fraud-graph?merchant_id=` | **RISK_OFFICER** only |
 | GET | `/api/risk/audit-logs` | **RISK_OFFICER** only |
@@ -92,7 +92,7 @@
 | kirana_ramesh | 779 (PD 0.6%) | AUTO_APPROVED | ₹60,000 limit (750+ band, 38% of GMV, rounded down); default Flex 13% → expected ~89 days (max 180), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
 | electronics_priya | 668 (PD 4.0%) | APPROVED_FLEX_EDI | ₹65,000 (640+ band, 24%); default Flex 9% → expected ~89 days; Fixed **7** bounces vs Flex **0**; stress days 10 vs 5 → +16.7% survival |
 | fraud_vikram | 303 (PD 96%) | REJECTED_FRAUD (graph flag AND score < 600 cut-off) | fraud 85/100, 36 loops, reciprocity 58%; no score tips, only the 90-day re-review path |
-| consumer_arjun | n/a | APPROVED (each of the 3 bills, from a fresh line) | balance ₹4,800 (persona data), line ₹27,500, disposable ₹20,503/mo, 9/9 bills on time. Electricity ₹12,000: ₹4,000 today + 2 × ₹4,060 → ₹120 fee · all-in APR ≈19.5% (XIRR; exact value depends on today vs next salary date). Flight ₹15,500 → ₹10,700 credit, ₹160.50 fee; Hospital ₹20,000 → ₹15,200 credit, ₹228 fee. After accepting Electricity, Flight is DECLINED on FOIR (56%) with a "Pay in 5" counter-offer; the line then blocks the Hospital bill (exposure cap). ₹1,850 bill → NOT_NEEDED. ~2–5 ms server latency (profile rebuilt per call) |
+| consumer_arjun | n/a | APPROVED (each of the 3 bills, from a fresh line) | balance ₹4,800 (persona data), line ₹27,500, disposable ₹20,503/mo, 9/9 bills on time. Electricity ₹12,000: ₹4,000 today + 2 × ₹4,060 → ₹120 fee · all-in APR ≈19.5% (XIRR; exact value depends on today vs next salary date). Flight ₹15,500 → ₹11,200 credit, ₹168 fee; Hospital ₹20,000 → ₹15,700 credit, ₹235.50 fee. Day-0 always leaves a reserve of min(₹500, 20% of balance). Outstanding principal amortises by the dated schedule. After accepting Electricity (balance ₹800), Flight is DECLINED on FOIR (~56%) with a longer-split counter-offer; the line then blocks the Hospital bill (exposure cap). ₹1,850 bill → NOT_NEEDED. ~2–5 ms server latency (profile rebuilt per call) |
 | economics (defaults) | n/a | n/a | ≈ ₹98.6 Cr annual net revenue |
 
 ---

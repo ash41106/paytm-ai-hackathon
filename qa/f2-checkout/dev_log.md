@@ -15,3 +15,15 @@ All 12 fix-list items are addressed.
 - **Tests (item 12):** `backend/tests/test_checkout.py` has 27 tests. They include programmatic late-payer and irregular-salary consumers that get declined, and a good programmatic profile that gets approved. `conftest.py` now clears the per-IP rate-limit window per test, because the suite exceeds 100 requests in a minute from one IP.
 
 Gates: pytest **71 passed** (44 F1 + 27 F2). `npm run build` passes with 0 TS errors. `smoke_test.py` against :8100 gives **27/27 PASS** (new checkout checks: pre-approved, 3 approvals with day-0 ≤ balance, NOT_NEEDED, accept 422/200, exposure on the 2nd loan, then a reset). Headless Chrome on :5180: an auto offer on all 3 bills, the KFS confirm button disabled until the box is ticked, a sanctioned loan id with the cooling-off date, the 2nd bill declined with reasons and a Pay-in-5 counter-offer that works, ₹1,850 giving NOT_NEEDED, and **0 console errors**.
+
+## Round 3 (response to score_round2.md, 85/100)
+
+1. **Tiles:** each tile now has its own label and hint. The ₹1,850 tile reads "Routine BESCOM bill · covered by balance · no credit". Tiles are numbered 1→4, and a "Demo order" line sits above them.
+2. **Exposure and declines:** when a loan is open, a banner reads "Evaluated against N open loan · EMI ₹X/mo · line used ₹Y/₹Z · Reset demo to start fresh". A decline after an approval adds "Responsible lending: declining protects Arjun. With his open loan, EMIs would reach 56% of disposable income (limit 40%)".
+3. **Header (`App.tsx`):** on Checkout it shows "Consumer Arjun Mehta" and *Arjun's* consent pill. App and `CheckoutCreditView` share the same consent state, so grant/revoke stays in sync. On Profit, both the persona switcher and the consent pill are hidden ("Portfolio view").
+4. **`/api/checkout/reset`:** a RISK_OFFICER may always reset. Any other role needs `PULSE_DEMO_MODE=1` plus active consent; otherwise it gets 403. Every reset is audited with `by_role` and `demo_mode`. The UI sends `X-Role: RISK_OFFICER` for this call only. There are 3 new tests, including the 403 cases.
+5. **Liquidity floor:** day-0 ≤ balance − min(₹500, 20% of balance), so the account is never emptied (new field `balance_left_after_today_inr`, also in the KFS). Electricity is unchanged (₹4,000 / ₹8,000 / ₹120). Flight is now ₹11,200 credit with a ₹168 fee, and Hospital ₹15,700 with ₹235.50; all 3 are still approved from a fresh line. A parametrised test covers it.
+6. **Amortisation:** `outstanding_principal()` amortises each loan by its dated schedule (pro-rata principal share of the instalments due ≤ today). The EMI drops out once the last instalment is due. A test checks full principal today, half after instalment 2 and 0 after the last, and that the freed line is visible to the next decision.
+7. **UI e2e:** a new `frontend/e2e/checkout.e2e.mjs` (playwright-core, env `E2E_URL`/`CHROME_PATH`/`PW_DIR`), documented in the README.
+
+Gates: pytest **79 passed** (44 F1 + 35 F2). Build passes with 0 TS errors. Smoke against :8100 gives 27/27 PASS. UI e2e gives **18/18 PASS, 0 console errors**.

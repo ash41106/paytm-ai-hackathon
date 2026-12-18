@@ -44,6 +44,8 @@ FEE_CAP_INR = 299.0           # ... capped
 DEFAULT_SPLIT = 3             # today + 2 salary-linked auto-debits
 MAX_SPLIT = 6
 MIN_CREDIT_INR = 500.0
+RESERVE_CAP_INR = 500.0       # day-0 never empties the account: keep min(₹500, 20% of balance) until payday
+RESERVE_SHARE = 0.20
 COOLING_OFF_DAYS = 3
 PENAL_CHARGE_INR = 236.0      # flat, per overdue instalment, incl. GST; no penal interest, no compounding
 
@@ -127,11 +129,29 @@ def credit_line(p: dict[str, Any]) -> float:
     return float(min(LINE_SHARE_OF_SALARY * p["avg_salary"], LINE_CAP_INR))
 
 
-def exposure(open_loans: list[dict[str, Any]]) -> dict[str, float]:
-    return {"open_loans": len(open_loans),
-            "outstanding_principal_inr": round(sum(l["principal_inr"] for l in open_loans), 2),
-            "existing_monthly_emi_inr": round(sum(l["monthly_emi_inr"] for l in open_loans), 2),
+def outstanding_principal(loan: dict[str, Any], today: date) -> tuple[float, float]:
+    """(principal still outstanding, monthly EMI still running) as of `today`, amortising by the dated schedule.
+    Each instalment after day 0 repays principal and fee pro rata."""
+    later = loan["schedule"][1:]
+    total = sum(i["amount"] for i in later) or 1.0
+    share = loan["principal_inr"] / total
+    paid = sum(i["amount"] for i in later if date.fromisoformat(i["due"]) <= today)
+    remaining = [i for i in later if date.fromisoformat(i["due"]) > today]
+    return max(0.0, loan["principal_inr"] - paid * share), (loan["monthly_emi_inr"] if remaining else 0.0)
+
+
+def exposure(open_loans: list[dict[str, Any]], today: Optional[date] = None) -> dict[str, float]:
+    today = today or date.today()
+    amort = [outstanding_principal(l, today) for l in open_loans]
+    live = [a for a in amort if a[0] > 0.005 or a[1] > 0]
+    return {"open_loans": len(live),
+            "outstanding_principal_inr": round(sum(a[0] for a in amort), 2),
+            "existing_monthly_emi_inr": round(sum(a[1] for a in amort), 2),
             "upfront_paid_inr": round(sum(l["upfront_inr"] for l in open_loans), 2)}
+
+
+def reserve_for(balance: float) -> float:
+    return round(min(RESERVE_CAP_INR, RESERVE_SHARE * balance), 2)
 
 
 def available_balance(wallet_balance: float, open_loans: list[dict[str, Any]]) -> float:
@@ -141,7 +161,8 @@ def available_balance(wallet_balance: float, open_loans: list[dict[str, Any]]) -
 
 # ---------------- offer ----------------
 def build_offer(amount: float, balance: float, n: int, today: date, salary_day: int) -> dict[str, Any]:
-    upfront = round(min(amount / n, balance), 2)          # day-0 part from own balance: never more than the balance
+    reserve = reserve_for(balance)                        # liquidity floor left in the account until payday
+    upfront = round(max(0.0, min(amount / n, balance - reserve)), 2)  # day-0 part: ≤ balance − reserve
     principal = round(amount - upfront, 2)                # lender pays this to the biller today
     fee = round(min(FEE_CAP_INR, principal * FEE_RATE), 2)
     repay = round(principal + fee, 2)
@@ -161,6 +182,7 @@ def build_offer(amount: float, balance: float, n: int, today: date, salary_day: 
         "lender": LENDER,
         "bill_amount_inr": amount,
         "upfront_today_inr": upfront,
+        "balance_left_after_today_inr": round(balance - upfront, 2),
         "credit_amount_inr": principal,
         "processing_fee_inr": fee,
         "interest_inr": 0.0,
@@ -175,6 +197,7 @@ def build_offer(amount: float, balance: float, n: int, today: date, salary_day: 
             "lender": LENDER,
             "credit_amount_inr": principal,
             "paid_from_your_balance_today_inr": upfront,
+            "balance_kept_for_you_inr": round(balance - upfront, 2),
             "processing_fee_inr": fee,
             "interest_inr": 0.0,
             "all_in_apr_pct": apr,
@@ -195,7 +218,7 @@ def evaluate_profile(p: dict[str, Any], balance: float, category: str, amount: f
                      _counter: bool = True) -> dict[str, Any]:
     """Pure decision for any consumer profile. `balance` is the balance available right now."""
     rule = CATEGORY_RULES[category]
-    ex = exposure(open_loans)
+    ex = exposure(open_loans, today)
     stability = stability_index(p)
     disposable = max(0.0, p["avg_salary"] - p["avg_monthly_spend"])
     line = credit_line(p)

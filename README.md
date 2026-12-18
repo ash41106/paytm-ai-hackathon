@@ -80,3 +80,12 @@ flowchart LR
 `GET /api/checkout/preapproved` · `POST /api/checkout/evaluate` · `POST /api/checkout/accept` · `POST /api/checkout/reset` · `POST /api/economics/simulate` · `GET /api/risk/fraud-graph?merchant_id=` · `GET /api/risk/audit-logs`
 
 > Lender names are used to illustrate a multi-lender menu. All lender terms, registration numbers and grievance contacts are **simulated**.
+
+
+## UI end-to-end test (Checkout Credit)
+With a backend and the Vite UI running (e.g. `cd backend && .venv/Scripts/python -m uvicorn main:app --port 8100` and `cd frontend && API_TARGET=http://localhost:8100 UI_PORT=5180 npx vite`), run:
+
+```
+PW_DIR=<dir with node_modules/playwright-core> E2E_URL=http://localhost:5180 CHROME_PATH="C:/Program Files/Google/Chrome/Application/chrome.exe" node frontend/e2e/checkout.e2e.mjs
+```
+It checks the consumer header, the auto offer on all bills, NOT_NEEDED, KFS gating, sanction (loan id + cooling-off), the exposure banner, the responsible-lending decline + counter-offer, reset, and 0 console errors. Exits 1 on failure.

@@ -1,6 +1,7 @@
 """Paytm PulseCredit: FastAPI entrypoint."""
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -311,10 +312,17 @@ def checkout_accept(body: CheckoutAccept):
 
 
 @app.post("/api/checkout/reset")
-def checkout_reset(body: CheckoutReset):
-    """Demo reset: closes the user's checkout loans so the demo is repeatable (the reset itself is audited)."""
+def checkout_reset(body: CheckoutReset, role: str = Depends(get_role)):
+    """Demo reset of the user's checkout loans. Destructive, so it is gated: a RISK_OFFICER may always reset;
+    anyone else only when the server runs with PULSE_DEMO_MODE=1 AND the user has active consent. Always audited."""
+    demo = os.environ.get("PULSE_DEMO_MODE") == "1"
+    if role != "RISK_OFFICER":
+        if not demo:
+            raise HTTPException(status_code=403, detail="RBAC: checkout reset requires RISK_OFFICER (or PULSE_DEMO_MODE=1 with active consent)")
+        require_consent(body.user_id)
     n = db.reset_consumer_loans(body.user_id)
-    db.append_audit("CHECKOUT_DEMO_RESET", mask_upi(PERSONAS[body.user_id]["upi"]), details={"loans_removed": n})
+    db.append_audit("CHECKOUT_DEMO_RESET", mask_upi(PERSONAS[body.user_id]["upi"]), decision="LOANS_REMOVED",
+                    details={"loans_removed": n, "by_role": role, "demo_mode": demo})
     return {"user_id": body.user_id, "loans_removed": n}
 
 

@@ -10,15 +10,16 @@ import database as db
 
 U = "consumer_arjun"
 TODAY = date(2026, 12, 18)
+RO = {"X-Role": "RISK_OFFICER"}
 BILLS = [("Electricity Bill", 12000), ("Flight Booking", 15500), ("Hospital", 20000)]
 
 
 @pytest.fixture()
 def arjun(client):
     assert client.post("/api/consent/toggle", json={"subject_id": U, "action": "grant"}).status_code == 200
-    assert client.post("/api/checkout/reset", json={"user_id": U}).status_code == 200
+    assert client.post("/api/checkout/reset", json={"user_id": U}, headers=RO).status_code == 200
     yield client
-    client.post("/api/checkout/reset", json={"user_id": U})
+    client.post("/api/checkout/reset", json={"user_id": U}, headers=RO)
 
 
 def _body(cat="Electricity Bill", amt=12000, **kw):
@@ -68,7 +69,8 @@ def test_instalments_sum_and_bill_paid_in_full():
         assert sum(i["amount"] for i in o["installments"]) == pytest.approx(o["total_payable_inr"])
         assert o["total_payable_inr"] == pytest.approx(amt + o["processing_fee_inr"])
         assert o["upfront_today_inr"] + o["credit_amount_inr"] == pytest.approx(amt)  # bill paid in full today
-        assert o["upfront_today_inr"] <= 4800  # day-0 never exceeds the balance
+        assert o["upfront_today_inr"] <= 4800 - 500  # day-0 never exceeds the balance minus the reserve
+        assert o["balance_left_after_today_inr"] >= 500
 
 
 # ---------------- need detection ----------------
@@ -134,7 +136,7 @@ def test_exposure_reduces_line_and_balance_then_declines_with_counter_offer(arju
     assert r["decision"] == "DECLINED" and r["signals"]["existing_monthly_emi"] == 4060
     assert [c["id"] for c in r["checks"] if not c["pass"]] == ["foir"]
     co = r["counter_offer"]
-    assert co["type"] == "LONGER_SPLIT" and co["n_instalments"] > 3 and co["offer"]["installments"][0]["amount"] <= 800
+    assert co["type"] == "LONGER_SPLIT" and co["n_instalments"] > 3 and co["offer"]["installments"][0]["amount"] <= 800 - ce.reserve_for(800)
     # accepting the counter-offer works; then the line is nearly used up and the hospital bill gets a smaller-amount offer
     assert arjun.post("/api/checkout/accept", json=_body("Flight Booking", 15500, n_instalments=co["n_instalments"],
                                                           kfs_acknowledged=True)).status_code == 200
@@ -157,7 +159,7 @@ def test_concurrent_accepts_never_exceed_limits(arjun):
 
 def test_reset_restores_demo_state(arjun):
     arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True))
-    assert arjun.post("/api/checkout/reset", json={"user_id": U}).json()["loans_removed"] == 1
+    assert arjun.post("/api/checkout/reset", json={"user_id": U}, headers=RO).json()["loans_removed"] == 1
     assert db.open_consumer_loans(U) == []
 
 
@@ -209,3 +211,53 @@ def test_validation_422(arjun, bad):
 
 def test_bad_idempotency_key_422(arjun):
     assert arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True, idempotency_key="x")).status_code == 422
+
+
+# ---------------- liquidity floor & amortisation ----------------
+@pytest.mark.parametrize("bal", [4800, 960, 300, 0])
+def test_day0_keeps_reserve(bal):
+    o = ce.build_offer(20000, bal, 3, TODAY, 1)
+    assert o["balance_left_after_today_inr"] == pytest.approx(ce.reserve_for(bal)) or o["upfront_today_inr"] == pytest.approx(20000 / 3)
+    assert o["balance_left_after_today_inr"] >= min(500, 0.2 * bal) - 0.01
+    if bal > 0:
+        assert o["balance_left_after_today_inr"] > 0  # never ₹0 before payday
+    assert o["upfront_today_inr"] + o["credit_amount_inr"] == pytest.approx(20000)
+
+
+def test_outstanding_amortises_by_schedule():
+    r = ce.evaluate_profile(_consumer(), 4800, "Electricity Bill", 12000, [], TODAY)
+    loan = ce.new_loan_record(r, r["offer"], "h", None)
+    d1, d2 = (date.fromisoformat(i["due"]) for i in loan["schedule"][1:])
+    assert ce.exposure([loan], TODAY)["outstanding_principal_inr"] == loan["principal_inr"]
+    mid = ce.exposure([loan], d1)
+    assert mid["outstanding_principal_inr"] == pytest.approx(loan["principal_inr"] / 2, abs=0.05)
+    assert mid["existing_monthly_emi_inr"] == loan["monthly_emi_inr"]
+    end = ce.exposure([loan], d2)
+    assert end["outstanding_principal_inr"] == pytest.approx(0, abs=0.01) and end["existing_monthly_emi_inr"] == 0 and end["open_loans"] == 0
+    # the freed line is visible to the next decision
+    later = ce.evaluate_profile(_consumer(), 4800, "Hospital", 20000, [loan], d2)
+    assert later["exposure"]["line_available_inr"] == ce.credit_line(_consumer())
+
+
+# ---------------- reset protection ----------------
+def test_reset_forbidden_for_merchant_without_demo_mode(arjun, monkeypatch):
+    monkeypatch.delenv("PULSE_DEMO_MODE", raising=False)
+    assert arjun.post("/api/checkout/reset", json={"user_id": U}).status_code == 403
+
+
+def test_reset_demo_mode_needs_consent(client, monkeypatch):
+    monkeypatch.setenv("PULSE_DEMO_MODE", "1")
+    client.post("/api/consent/toggle", json={"subject_id": U, "action": "revoke"})
+    try:
+        assert client.post("/api/checkout/reset", json={"user_id": U}).status_code == 403
+    finally:
+        client.post("/api/consent/toggle", json={"subject_id": U, "action": "grant"})
+    assert client.post("/api/checkout/reset", json={"user_id": U}).status_code == 200
+
+
+def test_reset_risk_officer_allowed_and_audited(client, monkeypatch):
+    monkeypatch.delenv("PULSE_DEMO_MODE", raising=False)
+    r = client.post("/api/checkout/reset", json={"user_id": U}, headers={"X-Role": "RISK_OFFICER"})
+    assert r.status_code == 200
+    row = next(l for l in db.list_audit(10) if l["event_type"] == "CHECKOUT_DEMO_RESET")
+    assert row["details"]["by_role"] == "RISK_OFFICER"

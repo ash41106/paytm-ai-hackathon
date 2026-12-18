@@ -74,6 +74,14 @@ export default function App() {
   }
 
   const needsMerchantData = tab === 'merchant' || tab === 'risk'
+  // The Checkout tab is about the consumer (Arjun): the header shows HIS consent, not the merchant's.
+  const [arjunConsent, setArjunConsent] = useState<ConsentStatus | null>(null)
+  useEffect(() => { if (tab === 'checkout') api.consent('consumer_arjun').then(setArjunConsent).catch(() => undefined) }, [tab])
+  const toggleArjun = async () => {
+    setArjunConsent(await api.toggleConsent('consumer_arjun', arjunConsent?.active ? 'revoke' : 'grant'))
+    setAuditTick((t) => t + 1)
+  }
+  const pill = tab === 'checkout' ? arjunConsent : consent
 
   return (
     <div className="min-h-screen">
@@ -91,7 +99,8 @@ export default function App() {
             </div>
           </div>
 
-          <label className="relative ml-auto flex items-center">
+          {needsMerchantData && (
+          <label data-testid="merchant-persona" className="relative ml-auto flex items-center">
             <span className="mr-2 text-xs text-white/60">Merchant persona</span>
             <select
               value={merchant}
@@ -105,17 +114,26 @@ export default function App() {
             <ChevronDown className="pointer-events-none absolute right-2 h-4 w-4 text-white/70" />
           </label>
 
+          )}
+          {tab === 'checkout' && (
+            <div data-testid="consumer-persona" className="ml-auto text-sm"><span className="mr-2 text-xs text-white/60">Consumer</span><b>Arjun Mehta</b> · Salaried · Bengaluru</div>
+          )}
+          {tab === 'profit' && <div className="ml-auto text-xs text-white/60">Portfolio view · no personal data</div>}
+
+          {tab !== 'profit' && (
           <button
-            onClick={toggleConsent}
-            title={consent?.active ? 'Click to revoke consent: underwriting will be blocked live' : 'Click to grant purpose-bound consent'}
+            onClick={tab === 'checkout' ? toggleArjun : toggleConsent}
+            title={pill?.active ? 'Click to revoke consent: underwriting will be blocked live' : 'Click to grant purpose-bound consent'}
             className={`flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold ring-1 transition ${
-              consent?.active ? 'bg-ok/15 text-emerald-200 ring-ok/40 hover:bg-ok/25' : 'bg-bad/20 text-red-200 ring-bad/40 hover:bg-bad/30'}`}
+              pill?.active ? 'bg-ok/15 text-emerald-200 ring-ok/40 hover:bg-ok/25' : 'bg-bad/20 text-red-200 ring-bad/40 hover:bg-bad/30'}`}
           >
-            {consent?.active ? <ShieldCheck className="h-4 w-4" /> : <ShieldOff className="h-4 w-4" />}
-            {consent?.active
-              ? <>Consent Active · Hash {consent.consent_hash?.slice(0, 8)}… <span className="opacity-70 underline">Revoke</span></>
-              : <>Consent {consent?.status === 'REVOKED' ? 'Revoked' : 'Missing'} · <span className="underline">Grant</span></>}
+            {pill?.active ? <ShieldCheck className="h-4 w-4" /> : <ShieldOff className="h-4 w-4" />}
+            {tab === 'checkout' && <span className="opacity-80">Arjun ·</span>}
+            {pill?.active
+              ? <>Consent Active · Hash {pill.consent_hash?.slice(0, 8)}… <span className="opacity-70 underline">Revoke</span></>
+              : <>Consent {pill?.status === 'REVOKED' ? 'Revoked' : 'Missing'} · <span className="underline">Grant</span></>}
           </button>
+          )}
 
           <div className="flex items-center rounded-lg bg-white/10 p-0.5 text-xs ring-1 ring-white/20">
             <UserCog className="mx-1.5 h-4 w-4 text-white/60" />
@@ -152,7 +170,7 @@ export default function App() {
           <RiskUnderwriterView analysis={analysis} merchantId={merchant} role={role} auditTick={auditTick}
             onSwitchRole={() => changeRole('RISK_OFFICER')} />
         )}
-        {tab === 'checkout' && <CheckoutCreditView />}
+        {tab === 'checkout' && <CheckoutCreditView consent={arjunConsent} onConsent={setArjunConsent} />}
         {tab === 'profit' && <PaytmProfitView />}
       </main>
 

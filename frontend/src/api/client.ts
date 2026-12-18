@@ -17,10 +17,10 @@ export class ApiError extends Error {
 let currentRole: Role = 'MERCHANT'
 export const setRole = (r: Role) => { currentRole = r }
 
-async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, role?: Role): Promise<T> {
   const res = await fetch(path, {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-Role': currentRole },
+    headers: { 'Content-Type': 'application/json', 'X-Role': role ?? currentRole },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await res.json().catch(() => ({}))
@@ -57,7 +57,8 @@ export const api = {
   checkoutAccept: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments: number, kfs_acknowledged: boolean, idempotency_key: string) =>
     request<CheckoutAcceptResult>('POST', '/api/checkout/accept',
       { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments, kfs_acknowledged, idempotency_key }),
-  checkoutReset: () => request<{ user_id: string; loans_removed: number }>('POST', '/api/checkout/reset', { user_id: 'consumer_arjun' }),
+  // demo reset is a privileged action: sent as RISK_OFFICER (the backend also allows it in PULSE_DEMO_MODE with consent)
+  checkoutReset: () => request<{ user_id: string; loans_removed: number }>('POST', '/api/checkout/reset', { user_id: 'consumer_arjun' }, 'RISK_OFFICER'),
   economics: (input: EconomicsInput) => request<Economics>('POST', '/api/economics/simulate', input),
   fraudGraph: (id: MerchantId) => request<FraudGraph>('GET', `/api/risk/fraud-graph?merchant_id=${id}`),
   auditLogs: () => request<AuditResponse>('GET', '/api/risk/audit-logs?limit=60'),
