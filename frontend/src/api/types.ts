@@ -74,6 +74,8 @@ export interface Scorecard {
   reason_codes: ReasonCode[]
   /** merchant-facing rows: integrity signals merged into one 'Clean transaction pattern' row; same sum */
   merchant_reason_codes: ReasonCode[]
+  /** expected default rate at the floor of each limit band (cut-off calibrated to a 12% PD) */
+  pd_bands: { band: string; min_score: number; limit_share_pct: number; pd_at_floor_pct: number | null }[]
   model_version: string
   train_auc: number
   explainer: string
@@ -138,6 +140,9 @@ export interface FlexDay {
 export interface FlexSim {
   inputs: { principal: number; apr_pct: number; tenure_days: number; flex_pct: number; floor: number; cap: number }
   total_repayable: number
+  /** merchant-calibrated Flex % whose expected tenure is near the stated tenure */
+  default_flex_pct: number
+  tenure: { stated_days: number; expected_days: number; max_days: number; expected_interest_inr: number; expected_total_repayable: number; note: string }
   fixed_edi: number
   avg_flex_deduction: number
   daily: FlexDay[]
@@ -194,6 +199,9 @@ export interface Kfs {
     nominal_interest_rate_pct: number
     annual_percentage_rate_pct: number
     tenure_days: number
+    expected_tenure_days: number
+    max_tenure_days: number
+    tenure_note: string
     processing_fee_inr: number
     processing_fee_note: string
     total_interest_inr: number

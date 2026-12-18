@@ -14,12 +14,12 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
   const f = a.features
   const rejected = a.decision !== 'AUTO_APPROVED' && a.decision !== 'APPROVED_FLEX_EDI'
   const fraudReject = a.decision === 'REJECTED_FRAUD'
-  const [flexPct, setFlexPct] = useState(8)
+  const [flexPct, setFlexPct] = useState(a.flex_edi.inputs.flex_pct)
   const [sim, setSim] = useState<FlexSim>(a.flex_edi)
   const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
   const timer = useRef<number | undefined>(undefined)
 
-  useEffect(() => { setSim(a.flex_edi); setFlexPct(8) }, [a])
+  useEffect(() => { setSim(a.flex_edi); setFlexPct(a.flex_edi.inputs.flex_pct) }, [a])
 
   const onSlide = (v: number) => {
     setFlexPct(v)
@@ -73,11 +73,12 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
               </div>
               <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
                 <Mini label="Est. daily deduction" value={inr(sim.avg_flex_deduction)} hint={`floor ₹${sim.inputs.floor} · cap ₹${sim.inputs.cap}`} />
-                <Mini label="Days to repay" value={`${sim.summary.flex_days_to_repay ?? '—'} days`} hint={`Fixed EDI: ${sim.summary.fixed_days_to_repay} days`} />
+                <Mini label="Expected tenure" value={`~${sim.tenure.expected_days} days`} hint={`max ${sim.tenure.max_days} · interest ${inr(sim.tenure.expected_interest_inr)}`} />
                 <Mini label="Bounces (30d)" value={`${sim.summary.flex_bounces} vs ${sim.summary.fixed_bounces}`} hint="Flex vs Fixed EDI" good={sim.summary.flex_bounces < sim.summary.fixed_bounces} />
                 <Mini label="Penalties saved" value={inr(sim.summary.penalties_saved_inr)} hint={`${sim.summary.fixed_bounces} × ₹236 dishonour`} good />
               </div>
               <p className="mt-3 text-xs text-slate-500">
+                {sim.tenure.note} Recommended for you: {sim.default_flex_pct}%.{' '}
                 On a slow day you pay less, and on a zero-sales day you pay nothing. The Fixed EDI of {inr(sim.fixed_edi)}/day would bounce whenever settlement is below it.
               </p>
             </Card>
@@ -234,7 +235,7 @@ function OfferCard({ o, onView }: { o: Offer; onView: () => void }) {
           <dl className="mt-2 space-y-1 text-xs text-slate-600">
             <Row k="Interest rate" v={`${o.apr_pct}% p.a.`} />
             <Row k="Processing fee" v={`${inr(o.processing_fee_inr)} (${o.processing_fee_pct}%+GST)`} />
-            <Row k="Interest (90d)" v={inr(o.total_interest_inr)} />
+            <Row k={`Interest (~${o.tenure_days}d expected)`} v={inr(o.total_interest_inr)} />
             <Row k="Disbursal" v={o.disbursal_tat} />
           </dl>
           <button onClick={onView} className="mt-4 rounded-lg bg-navy py-2 text-sm font-semibold text-white hover:bg-navy-2">View KFS & Accept</button>

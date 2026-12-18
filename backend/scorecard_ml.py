@@ -17,8 +17,8 @@ FEATURES = ["repeat_sales_share", "active_days_ratio", "cashflow_volatility_inde
             "trading_hours_consistency", "monthly_gmv_lakh", "reciprocity_ratio", "round_amount_ratio",
             "payer_concentration_index"]
 
-BASE_SCORE = 675          # score of the model's expected value (TreeSHAP bias): the "average applicant"
-PDO_FACTOR = 22.5 / math.log(2)  # 22.5 points to double the odds of repayment
+TARGET_PD_AT_CUTOFF = 0.12  # the cut-off score is calibrated to this probability of default
+PDO_FACTOR = 40 / math.log(2)  # 40 points to double the odds of repayment
 SCORE_MIN, SCORE_MAX = 300, 900
 
 
@@ -60,6 +60,9 @@ except Exception:  # pragma: no cover - fallback path
     HAVE_XGB = False
 
 
+_INTERCEPT, _RC_SLOPE, _RD_SLOPE, _CC_SLOPE = -3.2, 14.0, 8.0, 4.0
+
+
 def _synthetic(n: int = 6000, seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
     fraud = rng.random(n) < 0.08
@@ -78,8 +81,10 @@ def _synthetic(n: int = 6000, seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
     r, a, v, tcv, pk, g, rc, rd, cc = X.T
     # Weights: cash-flow behaviour (repeat sales, active days, volatility) dominates; trading-hours regularity is a
     # weak secondary signal (0.4), as it only proxies how established the shop's routine is.
-    logit = (-2.4 - 2.0 * (r - 0.55) - 5.0 * (a - 0.9) + 1.0 * (v - 0.45) + 0.15 * (tcv - 0.7)
-             - 0.4 * (pk - 0.8) - 0.35 * np.log(g / 1.5) + 5.5 * np.maximum(0, rc - 0.10) + 1.2 * np.maximum(0, rd - 0.12) + 1.5 * (cc - 0.15))  # integrity signals penalise only suspicious levels
+    logit = (_INTERCEPT - 2.0 * (r - 0.55) - 5.0 * (a - 0.9) + 1.0 * (v - 0.45) + 0.15 * (tcv - 0.7)
+             - 0.4 * (pk - 0.8) - 0.35 * np.log(g / 1.5) 
+             # integrity: a dead zone for organic levels, then a steep ramp (defence in depth behind the graph detector)
+             + _RC_SLOPE * np.maximum(0, rc - 0.10) + _RD_SLOPE * np.maximum(0, rd - 0.12) + _CC_SLOPE * np.maximum(0, cc - 0.30))
     y = (rng.random(n) < 1 / (1 + np.exp(-logit))).astype(int)
     return X, y
 
@@ -102,8 +107,25 @@ class Scorecard:
             self.version = "pulsecredit-gbc-occlusion-v1.3"
         from sklearn.metrics import roc_auc_score
         self.train_auc = round(float(roc_auc_score(y, self._pd(X))), 4)
-        # Anchor: the model's own expected value (TreeSHAP bias) scores BASE_SCORE, so feature rows sum to the score.
+        # Anchor: the model's own expected value (TreeSHAP bias) scores self.base_score, so feature rows sum to the score.
         self.expected_margin = self._shap_bias(X[:1]) if HAVE_XGB else float(np.mean(self._margin(X)))
+        # Base score of the average applicant, set so that score == cutoff exactly at TARGET_PD_AT_CUTOFF:
+        # cutoff = base - PDO * (logit(target) - expected)  =>  base = cutoff + PDO * (logit(target) - expected)
+        t = TARGET_PD_AT_CUTOFF
+        self.base_score = int(round(POLICY.cutoff + PDO_FACTOR * (math.log(t / (1 - t)) - self.expected_margin)))
+
+    def pd_at(self, score: float) -> float:
+        """Model PD implied by a score on this scale."""
+        m = self.expected_margin + (self.base_score - score) / PDO_FACTOR
+        return 1 / (1 + math.exp(-m))
+
+    def pd_bands(self) -> list[dict[str, Any]]:
+        """Expected default rate at the floor of each limit band, plus the decline zone, for the Risk tab."""
+        out = [{"band": f"{lo}+", "min_score": lo, "limit_share_pct": round(m * 100), "pd_at_floor_pct": round(self.pd_at(lo) * 100, 1)}
+               for lo, m in POLICY.limit_bands]
+        out.append({"band": f"< {POLICY.cutoff} (declined)", "min_score": SCORE_MIN, "limit_share_pct": 0,
+                    "pd_at_floor_pct": None})
+        return out
 
     def _shap_bias(self, x: np.ndarray) -> float:
         import xgboost as xgb
@@ -138,14 +160,14 @@ class Scorecard:
 
     def score_vector(self, x: np.ndarray) -> int:
         m = float(self._margin(x.reshape(1, -1))[0])
-        return int(np.clip(round(BASE_SCORE - PDO_FACTOR * (m - self.expected_margin)), SCORE_MIN, SCORE_MAX))
+        return int(np.clip(round(self.base_score - PDO_FACTOR * (m - self.expected_margin)), SCORE_MIN, SCORE_MAX))
 
     # ---- public API ----
     def evaluate(self, feats: dict[str, float], fraud: dict[str, Any]) -> dict[str, Any]:
         x = to_vector(feats, fraud)
         pd_ = float(self._pd(x.reshape(1, -1))[0])
         contribs, remainder, remainder_label = self._contribs(x)
-        unclipped = int(round(BASE_SCORE - PDO_FACTOR * (float(contribs.sum()) + remainder)))
+        unclipped = int(round(self.base_score - PDO_FACTOR * (float(contribs.sum()) + remainder)))
         score = int(np.clip(unclipped, SCORE_MIN, SCORE_MAX))
         reasons = []
         for i, name in enumerate(FEATURES):
@@ -157,7 +179,7 @@ class Scorecard:
                             "text": f"{p:+d} pts: {label}"})
         reasons.sort(key=lambda r: -abs(r["points"]))
         # remainder row absorbs the constant offset plus per-row rounding, so base + rows == unclipped score
-        offset = unclipped - BASE_SCORE - sum(r["points"] for r in reasons)
+        offset = unclipped - self.base_score - sum(r["points"] for r in reasons)
         if offset:
             lbl = remainder_label
             reasons.append({"feature": "calibration_offset", "points": int(offset), "value": None, "label": lbl,
@@ -166,7 +188,7 @@ class Scorecard:
             lbl = f"Score {'floor' if score == SCORE_MIN else 'ceiling'} adjustment ({SCORE_MIN}-{SCORE_MAX} scale)"
             reasons.append({"feature": "score_clip", "points": score - unclipped, "value": None, "label": lbl,
                             "text": f"{score - unclipped:+d} pts: {lbl}"})
-        return {"score": score, "base_score": BASE_SCORE, "probability_of_default": round(pd_, 4),
+        return {"score": score, "base_score": self.base_score, "pd_bands": self.pd_bands(), "probability_of_default": round(pd_, 4),
                 "reason_codes": reasons, "merchant_reason_codes": merchant_view(reasons), "model_version": self.version, "train_auc": self.train_auc,
                 "explainer": "XGBoost TreeSHAP (exact, additive)" if HAVE_XGB else "Occlusion attribution + residual"}
 
@@ -184,7 +206,15 @@ def merchant_view(reasons: list[dict[str, Any]]) -> list[dict[str, Any]]:
         n = sum(r["points"] for r in integ)
         integ = [{"feature": "clean_pattern", "points": n, "value": None, "label": "Clean transaction pattern",
                   "text": f"{n:+d} pts: Clean transaction pattern"}] if n else []
-    return cash + integ + tech
+    rows = cash + integ
+    small = [r for r in rows if abs(r["points"]) < 3]
+    if len(small) > 1:  # fold tiny rows into one so the merchant view stays readable (sum preserved)
+        n = sum(r["points"] for r in small)
+        rows = [r for r in rows if abs(r["points"]) >= 3]
+        if n:
+            rows.append({"feature": "other_factors", "points": n, "value": None, "label": "Other factors",
+                         "text": f"{n:+d} pts: Other factors"})
+    return rows + tech
 
 
 def to_vector(feats: dict[str, float], fraud: dict[str, Any]) -> np.ndarray:
@@ -276,7 +306,8 @@ def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[s
             "title": "Not eligible right now",
             "summary": f"Your PulseCredit score {score} is below the {POLICY.cutoff} cut-off.",
             "evidence": [],
-            "appeal": "See the steps on this page; we re-score your Soundbox cash flow every day.",
+            "appeal": ("Re-apply after 90 days of steady daily Soundbox collections, more repeat customers and fewer "
+                       "volatile weeks; we re-score your cash flow automatically every day."),
         }
     elif limit == 0:
         decision = "DECLINED_LOW_GMV"
@@ -374,7 +405,7 @@ def counterfactuals(sc: Scorecard, feats: dict[str, float], fraud: dict[str, Any
         tips = [t for t in tips if t["reaches_cutoff"]]
         if not tips and changes_all:
             ns, nl, _ = _tip(sc, x, changes_all, score, limit, gi)
-            if ns > score:
+            if ns >= CUTOFF:  # only a plan that actually reaches eligibility is shown
                 tips = [{
                     "feature": "combined_plan",
                     "action": ("No single step is enough. Over the next 90 days, combine: "

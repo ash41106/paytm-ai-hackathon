@@ -57,7 +57,7 @@ class ConsentToggle(Strict):
 
 class FlexSimRequest(Strict):
     merchant_id: MerchantId
-    flex_pct: float = Field(8.0, ge=5, le=15)
+    flex_pct: Optional[float] = Field(None, ge=5, le=15)  # None: merchant-calibrated default
     principal: Optional[float] = Field(None, gt=0, le=500000)
     apr_pct: Optional[float] = Field(None, ge=10, le=36)
     tenure_days: int = Field(90, ge=30, le=365)
@@ -68,7 +68,7 @@ class FlexSimRequest(Strict):
 class KfsAccept(Strict):
     merchant_id: MerchantId
     lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"]
-    flex_pct: float = Field(8.0, ge=5, le=15)
+    flex_pct: Optional[float] = Field(None, ge=5, le=15)
     cooling_off_acknowledged: bool
 
 
@@ -100,7 +100,7 @@ def _underwrite(mid: str) -> dict:
     return underwrite_profile(compute_features(mid), analyze_fraud(mid))
 
 
-def _flex(mid: str, uw: dict, flex_pct: float = 8.0, principal: Optional[float] = None, apr: Optional[float] = None,
+def _flex(mid: str, uw: dict, flex_pct: Optional[float] = None, principal: Optional[float] = None, apr: Optional[float] = None,
           tenure: int = 90, floor: float = 150, cap: float = 2000) -> dict:
     p = principal or (uw["limit"] if uw["limit"] > 0 else 50000)
     sim = flex_edi_engine.simulate(list(daily_settlements(mid).values), p, apr or uw["apr"] or apr_for(uw["score"]["score"]), tenure, flex_pct, floor, cap)
@@ -139,7 +139,8 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
     feats, fraud, sr = uw["features"], uw["fraud"], uw["score"]
     cfs = counterfactuals(get_scorecard(), feats, fraud, sr["score"], uw["limit"], uw["decision"])
     offers = kfs_engine.offer_menu(sr["score"], uw["limit"], apr_for(sr["score"]), feats["cashflow_volatility_index"],
-                                   fraud["is_fraud_flagged"], decline_title=(uw["rejection"] or {}).get("title"))
+                                   fraud["is_fraud_flagged"], decline_title=(uw["rejection"] or {}).get("title"),
+                                   tenure_for=_tenure_fn(merchant_id))
     reasons_txt = [r["text"] for r in sr["reason_codes"]]
     subject = mask_upi(persona["upi"])
     # By design every credit decision SHOWN to a borrower is logged (RBI digital-lending audit trail: the reason codes
@@ -183,7 +184,12 @@ def flex_simulate(body: FlexSimRequest):
     return _flex(body.merchant_id, uw, body.flex_pct, body.principal, body.apr_pct, body.tenure_days, body.floor, body.cap)
 
 
-def _kfs_for(merchant_id: str, lender_id: str, flex_pct: float, decision_id: str) -> dict:
+def _tenure_fn(mid: str):
+    s = list(daily_settlements(mid).values)
+    return lambda p, apr: flex_edi_engine.expected_tenure(s, p, apr, flex_edi_engine.calibrate_flex_pct(s, p, apr))
+
+
+def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], decision_id: str) -> dict:
     uw = _underwrite(merchant_id)
     offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                    uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"])
@@ -191,13 +197,16 @@ def _kfs_for(merchant_id: str, lender_id: str, flex_pct: float, decision_id: str
     if not offer["eligible"]:
         raise HTTPException(status_code=409, detail=f"Not eligible with this lender: {offer['ineligible_reason']}")
     persona = {**PERSONAS[merchant_id], "upi_masked": mask_upi(PERSONAS[merchant_id]["upi"])}
-    return kfs_engine.build_kfs(persona, offer, flex_pct, 150, 2000, decision_id)
+    s = list(daily_settlements(merchant_id).values)
+    pct = flex_pct if flex_pct is not None else flex_edi_engine.calibrate_flex_pct(s, offer["principal"], offer["apr_pct"])
+    days = flex_edi_engine.expected_tenure(s, offer["principal"], offer["apr_pct"], pct)
+    return kfs_engine.build_kfs(persona, offer, pct, 150, 2000, decision_id, days, flex_edi_engine.MAX_TENURE_DAYS)
 
 
 @app.get("/api/kfs/{merchant_id}/{lender_id}")
 def kfs_get(merchant_id: MerchantId, lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"],
-            flex_pct: float = 8.0):
-    if not 5 <= flex_pct <= 15:
+            flex_pct: Optional[float] = None):
+    if flex_pct is not None and not 5 <= flex_pct <= 15:
         raise HTTPException(status_code=422, detail="flex_pct must be between 5 and 15")
     require_consent(merchant_id)
     return _kfs_for(merchant_id, lender_id, flex_pct, "PREVIEW-" + str(int(time.time())))
@@ -211,7 +220,7 @@ def kfs_accept(body: KfsAccept):
     kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct, "ACCEPT-" + str(int(time.time())))
     did = db.append_audit("KFS_ACCEPTED", mask_upi(PERSONAS[body.merchant_id]["upi"]), model_version="kfs-engine-v1.0",
                           decision="LOAN_SANCTIONED", consent_hash=consent["consent_hash"],
-                          reason_codes=[f"Lender: {kfs['lender']['name']}", f"Flex-EDI {body.flex_pct}%",
+                          reason_codes=[f"Lender: {kfs['lender']['name']}", f"Flex-EDI {kfs['repayment']['flex_edi_pct']}%",
                                         "Cooling-off acknowledged"],
                           details={"kfs_id": kfs["kfs_id"], "principal": kfs["loan"]["principal_inr"],
                                    "apr": kfs["loan"]["annual_percentage_rate_pct"]})

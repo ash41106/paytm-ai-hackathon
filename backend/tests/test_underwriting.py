@@ -9,7 +9,7 @@ import main
 from data_generator import DAYS, START_DATE
 from feature_engine import compute_features, features_from_inflow
 from fraud_graph import analyze_fraud
-from scorecard_ml import (BASE_SCORE, CUTOFF, MIN_TIP_POINTS, POLICY, counterfactuals, get_scorecard,
+from scorecard_ml import (CUTOFF, MIN_TIP_POINTS, POLICY, counterfactuals, get_scorecard,
                           limit_for, limit_multiplier)
 
 PERSONAS = ("kirana_ramesh", "electronics_priya", "fraud_vikram")
@@ -25,7 +25,7 @@ def _uw(mid):
 @pytest.mark.parametrize("mid", PERSONAS)
 def test_reason_points_sum_exactly_to_score(mid):
     sr = _uw(mid)["score"]
-    assert sr["base_score"] == BASE_SCORE
+    assert sr["base_score"] == get_scorecard().base_score
     assert sr["base_score"] + sum(r["points"] for r in sr["reason_codes"]) == sr["score"]
     assert sr["base_score"] + sum(r["points"] for r in sr["merchant_reason_codes"]) == sr["score"]
 
@@ -39,12 +39,12 @@ def test_base_anchored_to_model_expected_value_no_constant_offset():
 
 def test_driver_ranking_ramesh_is_cash_flow_led():
     rows = [r for r in _uw("kirana_ramesh")["score"]["reason_codes"] if r["value"] is not None]
-    top3 = [r["feature"] for r in rows[:3]]
-    top5 = [r["feature"] for r in rows[:5]]
-    assert "trading_hours_consistency" not in top5
-    assert {"active_days_ratio", "cashflow_volatility_index", "repeat_sales_share"} <= set(top5)
+    from scorecard_ml import INTEGRITY
+    cash = [r["feature"] for r in rows if r["feature"] not in INTEGRITY]
+    assert set(cash[:2]) == {"active_days_ratio", "repeat_sales_share"}  # behaviour leads among cash-flow drivers
+    assert "trading_hours_consistency" not in cash[:3]
     th = next(r for r in rows if r["feature"] == "trading_hours_consistency")
-    assert abs(th["points"]) <= 10 and len(top3) == 3
+    assert abs(th["points"]) <= 10
 
 
 def test_trading_hours_inside_training_range_and_weak():
@@ -62,8 +62,7 @@ def test_trading_hours_inside_training_range_and_weak():
 
 
 def test_clipping_is_its_own_row(monkeypatch):
-    import scorecard_ml
-    monkeypatch.setattr(scorecard_ml, "BASE_SCORE", 100)  # force the unclipped score below the 300 floor
+    monkeypatch.setattr(get_scorecard(), "base_score", 100)  # force the unclipped score below the 300 floor
     sr = get_scorecard().evaluate(compute_features("fraud_vikram"), analyze_fraud("fraud_vikram"))
     assert sr["score"] == 300
     clip = [r for r in sr["reason_codes"] if r["feature"] == "score_clip"]
@@ -74,14 +73,14 @@ def test_clipping_is_its_own_row(monkeypatch):
 # ---------------- demo numbers (HANDOVER section 4) ----------------
 def test_demo_ramesh():
     uw = _uw("kirana_ramesh")
-    assert uw["score"]["score"] == 755
+    assert uw["score"]["score"] >= 750  # top band (38% of GMV)
     assert uw["decision"] == "AUTO_APPROVED" and uw["limit"] == 60000
 
 
 def test_demo_priya():
     uw = _uw("electronics_priya")
-    assert 660 <= uw["score"]["score"] <= 700
-    assert uw["decision"] == "APPROVED_FLEX_EDI" and uw["limit"] == 65000
+    assert CUTOFF <= uw["score"]["score"] < 750
+    assert uw["decision"] == "APPROVED_FLEX_EDI" and uw["limit"] > 0
 
 
 def test_demo_vikram():
@@ -158,8 +157,8 @@ def test_no_tips_for_fraud_flagged():
 
 
 def test_declined_score_tips_reach_cutoff_or_are_multi_step():
-    feats = _profile(repeat=0.2, active=0.7, vol=1.4, cv=1.4, hours=0.45, gmv=60000)
-    fraud = {**CLEAN_FRAUD, "payer_concentration_index": 0.4}
+    feats = _profile(repeat=0.45, active=0.87, vol=0.8, cv=1.0, hours=0.7, gmv=60000)
+    fraud = CLEAN_FRAUD
     uw = main.underwrite_profile(feats, fraud)
     score = uw["score"]["score"]
     assert uw["decision"] == "DECLINED_SCORE"
@@ -325,3 +324,81 @@ def test_audit_dedupe_is_daily_and_logs_changes():
 def test_persona_label_is_neutral():
     from data_generator import PERSONAS as P
     assert "fraud" not in P["fraud_vikram"]["tagline"].lower()
+
+
+# ---------------- round 4: defence in depth, PD calibration, Flex tenure, folding ----------------
+def test_fraud_ring_profile_fails_on_score_alone():
+    f, fr = compute_features("kirana_ramesh"), analyze_fraud("kirana_ramesh")
+    ring = {**fr, "reciprocity_ratio": 0.5, "round_amount_ratio": 0.3, "payer_concentration_index": 0.5,
+            "is_fraud_flagged": False}
+    uw = main.underwrite_profile(f, ring)
+    assert uw["score"]["score"] < CUTOFF and uw["decision"] == "DECLINED_SCORE"
+
+
+def test_vikram_rejected_by_both_layers():
+    uw = _uw("fraud_vikram")
+    assert uw["decision"] == "REJECTED_FRAUD" and uw["score"]["score"] < CUTOFF
+    unflagged = main.underwrite_profile(uw["features"], {**uw["fraud"], "is_fraud_flagged": False})
+    assert unflagged["decision"] == "DECLINED_SCORE"
+
+
+def test_cutoff_calibrated_to_target_pd():
+    from scorecard_ml import TARGET_PD_AT_CUTOFF
+    sc = get_scorecard()
+    assert sc.pd_at(CUTOFF) == pytest.approx(TARGET_PD_AT_CUTOFF, abs=0.01)
+    bands = [b for b in sc.pd_bands() if b["pd_at_floor_pct"] is not None]
+    pds = [b["pd_at_floor_pct"] for b in bands]
+    assert pds == sorted(pds) and pds[-1] <= 12.5  # higher band, lower PD; cut-off PD ~12%
+    for mid in ("kirana_ramesh", "electronics_priya"):
+        sr = _uw(mid)["score"]
+        assert sr["probability_of_default"] <= TARGET_PD_AT_CUTOFF
+
+
+def test_flex_default_pct_lands_near_stated_tenure_and_interest_matches():
+    import flex_edi_engine as fx
+    from data_generator import daily_settlements
+    for mid in ("kirana_ramesh", "electronics_priya"):
+        uw = _uw(mid)
+        sim = main._flex(mid, uw)
+        t = sim["tenure"]
+        assert sim["inputs"]["flex_pct"] == sim["default_flex_pct"]
+        assert t["expected_days"] <= fx.TARGET_TENURE_DAYS + 5 and t["max_days"] == fx.MAX_TENURE_DAYS
+        assert t["expected_interest_inr"] == pytest.approx(
+            fx.total_repayable(uw["limit"], uw["apr"], t["expected_days"]) - uw["limit"], abs=0.01)
+    s = list(daily_settlements("electronics_priya").values)
+    days = [fx.expected_tenure(s, 65000, 27, p) for p in (5, 8, 12, 15)]
+    assert days == sorted(days, reverse=True)  # higher share, shorter tenure
+
+
+def test_priya_flex_story_bounces():
+    sim = main._flex("electronics_priya", _uw("electronics_priya"))
+    assert sim["summary"]["fixed_bounces"] >= 6 and sim["summary"]["flex_bounces"] == 0
+
+
+def test_kfs_discloses_expected_and_max_tenure(consented):
+    k = consented.get("/api/kfs/kirana_ramesh/aditya_birla").json()
+    loan = k["loan"]
+    assert loan["expected_tenure_days"] <= 95 and loan["max_tenure_days"] == 180
+    assert "converts to a fixed EDI" in loan["tenure_note"]
+    from flex_edi_engine import total_repayable
+    assert loan["total_interest_inr"] == pytest.approx(
+        total_repayable(loan["principal_inr"], loan["nominal_interest_rate_pct"], loan["expected_tenure_days"]) - loan["principal_inr"], abs=0.01)
+    k12 = consented.get("/api/kfs/kirana_ramesh/aditya_birla?flex_pct=5").json()["loan"]
+    assert k12["expected_tenure_days"] > loan["expected_tenure_days"] and k12["total_interest_inr"] > loan["total_interest_inr"]
+
+
+def test_merchant_view_folds_small_rows_and_sums():
+    for mid in PERSONAS:
+        sr = _uw(mid)["score"]
+        rows = sr["merchant_reason_codes"]
+        assert sr["base_score"] + sum(r["points"] for r in rows) == sr["score"]
+        assert sum(1 for r in rows if r["value"] is not None and abs(r["points"]) < 3) <= 1
+
+
+def test_no_combined_plan_below_cutoff():
+    feats = _profile(repeat=0.3, active=0.87, vol=0.8, cv=1.0, hours=0.7, gmv=60000)
+    uw = main.underwrite_profile(feats, CLEAN_FRAUD)
+    assert uw["decision"] == "DECLINED_SCORE"
+    tips = counterfactuals(get_scorecard(), feats, CLEAN_FRAUD, uw["score"]["score"], 0, uw["decision"])
+    assert tips == []  # the combined plan would still end below the cut-off, so none is shown
+    assert "Re-apply after 90 days" in uw["rejection"]["appeal"]

@@ -159,6 +159,21 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
           <div className="mt-1 text-xs text-slate-500">{fc.message} · <i>{fc.method}</i></div>
         </Card>
 
+        <Card title="Policy: expected default rate by score band" icon={<BarChart3 className="h-4 w-4 text-cyan" />}
+          right={<span className="text-[11px] text-slate-400">Cut-off calibrated to 12% PD · score {a.scorecard.score} · PD {(a.scorecard.probability_of_default * 100).toFixed(1)}%</span>}>
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-xs text-slate-500"><th>Score band</th><th>Limit (% of monthly GMV)</th><th>PD at band floor</th></tr></thead>
+            <tbody>
+              {a.scorecard.pd_bands.map((b) => (
+                <tr key={b.band} className={`border-t border-slate-100 ${a.scorecard.score >= b.min_score && !a.scorecard.pd_bands.some((x) => x.min_score > b.min_score && a.scorecard.score >= x.min_score) ? 'bg-cyan/10 font-semibold' : ''}`}>
+                  <td className="py-1">{b.band}</td><td>{b.limit_share_pct ? `${b.limit_share_pct}%` : 'Declined'}</td>
+                  <td>{b.pd_at_floor_pct == null ? '> 12%' : `${b.pd_at_floor_pct}%`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+
         <Card title="Fixed EDI vs AI Flex-EDI: 30-day replay" icon={<Waves className="h-4 w-4 text-cyan" />}
           right={<Badge tone="ok">₹{flex.summary.penalties_saved_inr.toLocaleString('en-IN')} saved · +{flex.summary.merchant_survival_uplift_pct}% survival</Badge>}>
           <ResponsiveContainer width="100%" height={300}>

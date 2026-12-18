@@ -15,8 +15,55 @@ def total_repayable(principal: float, apr_pct: float, tenure_days: int) -> float
     return round(principal * (1 + apr_pct / 100 * tenure_days / 365), 2)
 
 
+TARGET_TENURE_DAYS = 90   # stated tenure; the default Flex % is calibrated per merchant to land near it
+MAX_TENURE_DAYS = 180     # hard stop: any balance left then converts to a fixed EDI over CONVERT_DAYS
+CONVERT_DAYS = 30
+FLEX_MIN, FLEX_MAX, FLEX_STEP = 5.0, 15.0, 0.5
+
+
+def flex_deduction(cash: float, flex_pct: float, floor: float, cap: float) -> float:
+    """Pay-as-you-earn deduction for one day: % of settlement within [floor, cap], never more than the cash."""
+    if cash <= 0:
+        return 0.0
+    return min(cash, min(cap, max(floor, cash * flex_pct / 100)))
+
+
+def expected_tenure(settlements: list[float], principal: float, apr_pct: float, flex_pct: float,
+                    floor: float = 150.0, cap: float = 2000.0) -> int:
+    """Expected days to repay with Flex-EDI, replaying the merchant's own 90-day settlement history (seasonality
+    included) and charging simple interest on the expected days (fixed point). Capped at MAX_TENURE_DAYS."""
+    hist = [float(c) for c in settlements] or [0.0]
+    days = TARGET_TENURE_DAYS
+    for _ in range(6):
+        due = total_repayable(principal, apr_pct, days)
+        paid, t = 0.0, 0
+        while paid < due and t < MAX_TENURE_DAYS:
+            paid += flex_deduction(hist[t % len(hist)], flex_pct, floor, cap)
+            t += 1
+        if t == days:
+            break
+        days = t
+    return days
+
+
+def calibrate_flex_pct(settlements: list[float], principal: float, apr_pct: float,
+                       floor: float = 150.0, cap: float = 2000.0) -> float:
+    """Smallest Flex % (5-15, step 0.5) whose expected tenure is within TARGET_TENURE_DAYS; 15% if none is."""
+    pct = FLEX_MIN
+    while pct <= FLEX_MAX:
+        if expected_tenure(settlements, principal, apr_pct, pct, floor, cap) <= TARGET_TENURE_DAYS:
+            return pct
+        pct += FLEX_STEP
+    return FLEX_MAX
+
+
 def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_days: int = 90,
-             flex_pct: float = 8.0, floor: float = 150.0, cap: float = 2000.0) -> dict[str, Any]:
+             flex_pct: float | None = None, floor: float = 150.0, cap: float = 2000.0) -> dict[str, Any]:
+    calibrated = calibrate_flex_pct(settlements, principal, apr_pct, floor, cap)
+    if flex_pct is None:
+        flex_pct = calibrated
+    exp_days = expected_tenure(settlements, principal, apr_pct, flex_pct, floor, cap)
+    flex_due = total_repayable(principal, apr_pct, exp_days)
     s = np.asarray(settlements[-30:], dtype=float)
     due = total_repayable(principal, apr_pct, tenure_days)
     edi = round(due / tenure_days, 2)
@@ -37,13 +84,9 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
         fixed_out -= f_ded
         fixed_paid += f_ded
         # Flex-EDI: a % of the day's settlement within [floor, cap], never more than the cash that came in
-        if cash <= 0:
-            x_ded, x_short = 0.0, False  # no sales -> nothing due (revenue share of zero)
-        else:
-            want = min(cap, max(floor, cash * flex_pct / 100))
-            x_ded = min(want, cash)
-            x_short = cash < floor
-            xb += int(x_short)
+        x_ded = flex_deduction(cash, flex_pct, floor, cap)  # no sales -> nothing due
+        x_short = 0 < cash < floor
+        xb += int(x_short)
         x_ded = min(x_ded, flex_out)
         flex_out -= x_ded
         flex_paid += x_ded
@@ -62,13 +105,24 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
                      "fixed_retained": round(f_keep, 2), "flex_retained": round(x_keep, 2)})
 
     avg_flex = flex_paid / len(s) if len(s) else 0
-    flex_days = int(np.ceil(due / avg_flex)) if avg_flex > 0 else None
+    flex_days = exp_days
     # Fixed EDI: every bounced instalment is pushed to the end of the tenure
     fixed_days = tenure_days + fb
     return {
         "inputs": {"principal": principal, "apr_pct": apr_pct, "tenure_days": tenure_days,
                    "flex_pct": flex_pct, "floor": floor, "cap": cap},
         "total_repayable": due,
+        "default_flex_pct": calibrated,
+        "tenure": {
+            "stated_days": tenure_days,
+            "expected_days": exp_days,
+            "max_days": MAX_TENURE_DAYS,
+            "expected_interest_inr": round(flex_due - principal, 2),
+            "expected_total_repayable": flex_due,
+            "note": (f"Expected ~{exp_days} days at {flex_pct}% of daily sales (from your own 90-day history); interest is "
+                     f"charged only for the days used. Any balance left on day {MAX_TENURE_DAYS} converts to a fixed "
+                     f"EDI over {CONVERT_DAYS} days."),
+        },
         "fixed_edi": edi,
         "avg_flex_deduction": round(avg_flex, 2),
         "daily": rows,
