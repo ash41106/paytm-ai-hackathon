@@ -12,7 +12,8 @@ Read `HANDOVER.md` and `README.md` first. Do not break the verified demo numbers
 - A demo backend runs on :8000 and the demo UI on :5173. **Never stop or restart them.** Never kill processes you did not start.
 - For testing, start your own backend: `cd backend && .venv/Scripts/python -m uvicorn main:app --port 8100` (run it in the background), and stop it **by its own PID** when you finish.
   Use a separate DB so the demo audit log stays clean: set env `PULSE_DB_PATH` (supported by database.py) to e.g. `backend/test_<name>.db`, and delete it afterwards.
-- UI checks: `cd frontend && API_TARGET=http://localhost:8100 UI_PORT=5180 npx vite` (background); stop it by PID afterwards.
+- UI checks: `cd frontend && API_TARGET=http://localhost:8100 UI_PORT=5180 npx vite --bypass-lock` (background; the flag is needed because the demo Vite already runs); stop it by PID afterwards.
+- Do NOT run git commit or push; the coordinator does that after each round.
   Headless browser: playwright-core is installed at `C:/Users/Ashpreet Singh/AppData/Local/Temp/claude/s/196356514550/scratchpad/e2e` (run node scripts from there). Chrome: `C:/Program Files/Google/Chrome/Application/chrome.exe`.
 - Shell: Git Bash on Windows. Set `PYTHONIOENCODING=utf-8` for Python output containing ₹.
 - Quality gates that must stay green: `frontend: npm run build` (0 TS errors), `python smoke_test.py` (point it at your port via env `PULSE_API`), and `backend/.venv/Scripts/python -m pytest backend/tests -q`.
