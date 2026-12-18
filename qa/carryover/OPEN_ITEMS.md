@@ -26,3 +26,7 @@
 
 ## From F7 round 3 (passed at 92)
 - Lockout can be used as a DoS: key the lock by username and IP, or use progressive delays. In production, use OIDC or the Paytm app session.
+
+## From F8 round 3 (passed at 90)
+- Use one "net per loan" definition (scoring cost included or excluded) and label it.
+- Replace "return on DLG capital" with the DLG top-up cash needed.
