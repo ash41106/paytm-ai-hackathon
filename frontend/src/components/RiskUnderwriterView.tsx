@@ -8,6 +8,7 @@ import { api, ApiError, inr, inrShort, pct } from '../api/client'
 import type { Analysis, AuditResponse, FraudGraph, MerchantId, Role } from '../api/types'
 import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
 import FraudGraphCanvas from './FraudGraphCanvas'
+import { CostCompare, MaxTenureWarning } from './FlexParts'
 
 const money = (v: unknown) => inr(Number(v))
 const shortDate = (d: string) => d.slice(5)
@@ -174,29 +175,40 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
           </table>
         </Card>
 
-        <Card title="Fixed EDI vs AI Flex-EDI: 30-day replay" icon={<Waves className="h-4 w-4 text-cyan" />}
-          right={<Badge tone="ok">₹{flex.summary.penalties_saved_inr.toLocaleString('en-IN')} saved · +{flex.summary.merchant_survival_uplift_pct}% survival</Badge>}>
+        <Card title="Fixed EDI vs AI Flex-EDI: back-test" icon={<Waves className="h-4 w-4 text-cyan" />}
+          right={<span title={flex.summary.stress_day_definition}>
+            <Badge tone="ok">{inr(flex.summary.penalties_saved_inr)} bounce charges avoided · {flex.summary.stress_days_avoided} liquidity-stress days avoided ⓘ</Badge>
+          </span>}>
+          <div data-testid="backtest-label" className="mb-1 text-xs font-medium text-slate-600">{flex.backtest.label}</div>
           <ResponsiveContainer width="100%" height={300}>
             <ComposedChart data={flex.daily} margin={{ left: 4, right: 8 }}>
               <CartesianGrid stroke="#EEF2F7" vertical={false} />
               <XAxis dataKey="day" tick={{ fontSize: 10 }} />
-              <YAxis tickFormatter={(v) => inrShort(Number(v))} tick={{ fontSize: 10 }} width={56} />
+              <YAxis yAxisId="cash" tickFormatter={(v) => inrShort(Number(v))} tick={{ fontSize: 10 }} width={56}
+                label={{ value: 'Settlement', angle: -90, position: 'insideLeft', fontSize: 10, fill: '#94A3B8' }} />
+              <YAxis yAxisId="ded" orientation="right" tickFormatter={(v) => inrShort(Number(v))} tick={{ fontSize: 10 }} width={56}
+                label={{ value: 'Deduction', angle: 90, position: 'insideRight', fontSize: 10, fill: '#00BAF2' }} />
               <Tooltip formatter={(v, n) => [money(v), String(n)]} labelFormatter={(l) => `Day ${l}`} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Bar dataKey="settlement" name="Daily UPI settlement" fill="#CBD5E1" radius={[3, 3, 0, 0]} />
-              <ReferenceLine y={flex.fixed_edi} stroke="#002970" strokeDasharray="5 4" label={{ value: `Fixed EDI ${inr(flex.fixed_edi)}`, fontSize: 10, fill: '#002970', position: 'insideTopRight' }} />
-              <Line type="monotone" dataKey="flex_deduction" name="Flex-EDI deduction" stroke="#00BAF2" strokeWidth={2.5} dot={false} />
-              <Line type="stepAfter" dataKey="fixed_deduction" name="Fixed EDI collected" stroke="#002970" strokeWidth={1.5} dot={false} />
-              <Scatter dataKey="fixed_bounce_marker" name="Fixed EDI bounce (₹236)" fill="#EF4444" shape="cross" />
+              <Bar yAxisId="cash" dataKey="settlement" name="Daily UPI settlement (left axis)" fill="#E2E8F0" radius={[3, 3, 0, 0]} />
+              <ReferenceLine yAxisId="ded" y={flex.fixed_edi} stroke="#002970" strokeDasharray="5 4" label={{ value: `Fixed EDI ${inr(flex.fixed_edi)}`, fontSize: 10, fill: '#002970', position: 'insideTopRight' }} />
+              <Line yAxisId="ded" type="monotone" dataKey="flex_deduction" name="Flex-EDI deduction (right axis)" stroke="#00BAF2" strokeWidth={2.5} dot={false} />
+              <Line yAxisId="ded" type="stepAfter" dataKey="fixed_deduction" name="Fixed EDI collected (right axis)" stroke="#002970" strokeWidth={1.5} dot={false} />
+              <Scatter yAxisId="ded" dataKey="fixed_bounce_marker" name="Fixed EDI bounce (₹236)" fill="#EF4444" shape="cross" />
             </ComposedChart>
           </ResponsiveContainer>
           <div className="mt-2 grid grid-cols-4 gap-2">
-            <Metric k="Fixed bounces" v={String(flex.summary.fixed_bounces)} bad={flex.summary.fixed_bounces > 0} />
-            <Metric k="Flex bounces" v={String(flex.summary.flex_bounces)} bad={flex.summary.flex_bounces > 0} />
-            <Metric k="Stress days F/X" v={`${flex.summary.fixed_stress_days} / ${flex.summary.flex_stress_days}`} />
-            <Metric k="Score hit avoided" v={`${flex.summary.credit_score_hit_avoided_pts} pts`} />
+            <Metric k="Fixed bounces (30d)" v={String(flex.summary.fixed_bounces)} bad={flex.summary.fixed_bounces > 0} />
+            <Metric k="Flex bounces (30d)" v={String(flex.summary.flex_bounces)} bad={flex.summary.flex_bounces > 0} />
+            <Metric k="Stress days Fixed / Flex" v={`${flex.summary.fixed_stress_days} / ${flex.summary.flex_stress_days}`} title={flex.summary.stress_day_definition} />
+            <Metric k="Days to repay Fixed / Flex" v={`${flex.summary.fixed_days_to_repay} / ${flex.summary.flex_days_to_repay}`} />
           </div>
-          {flex.hypothetical && <div className="mt-2 text-xs text-slate-500">Hypothetical ₹50,000 loan; the merchant is not eligible.</div>}
+          <MaxTenureWarning m={flex.max_tenure} />
+          <CostCompare c={flex.cost_comparison} compact />
+          <div className="mt-2 text-[11px] text-slate-400">
+            {flex.summary.stress_day_definition} {flex.backtest.fixed_model_note} Flex {flex.inputs.flex_pct}% · {inr(flex.inputs.principal)} at {flex.inputs.apr_pct}% p.a.
+          </div>
+          {flex.hypothetical && <div className="mt-2 text-xs text-slate-500">Hypothetical ₹50,000 loan for illustration only (APR clamped to the 36% product maximum); the merchant is not eligible.</div>}
         </Card>
       </div>
 
@@ -250,9 +262,9 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
   )
 }
 
-function Metric({ k, v, bad }: { k: string; v: string; bad?: boolean }) {
+function Metric({ k, v, bad, title }: { k: string; v: string; bad?: boolean; title?: string }) {
   return (
-    <div className="rounded-lg bg-canvas px-3 py-2">
+    <div className="rounded-lg bg-canvas px-3 py-2" title={title}>
       <div className="text-[10px] font-semibold uppercase text-slate-500">{k}</div>
       <div className={`num text-sm font-bold ${bad ? 'text-bad' : 'text-navy'}`}>{v}</div>
     </div>

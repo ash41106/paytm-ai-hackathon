@@ -41,7 +41,7 @@
 | `feature_engine.py` | 12 cash-flow features + Holt damped-trend × DOW 14-day forecast + crunch detection |
 | `fraud_graph.py` | NetworkX DiGraph, SCCs, `simple_cycles(length_bound=4)`, reciprocity/round/concentration, fraud score, nodes/edges JSON (HMAC-tokenised ids, masked labels) |
 | `scorecard_ml.py` | XGBoost (monotone constraints) on 6,000 synthetic MSMEs. TreeSHAP gives points: `score = 660 − (22.5/ln2)·Δlog-odds`. Also the limit/APR policy and the counterfactual advisor |
-| `flex_edi_engine.py` | 30-day Fixed vs Flex replay: bounces, ₹236 fee, stress days, days to repay |
+| `flex_edi_engine.py` | One `plan()` prices Flex (fixed-point tenure, 180-day max + priced fixed-EDI conversion); slow-day carry-forward; calibration (largest % with tenure ≥ 90 → avg ≤ EDI); Fixed vs Flex total cost on the same 90-day replay; 30-day back-test; Trust Charter with per-merchant proofs. Tests: `backend/tests/test_flex_edi.py` |
 | `kfs_engine.py` | 3 simulated NBFCs (Hero FinCorp / Aditya Birla / SMFG), neutral menu, full KFS JSON |
 | `checkout_engine.py` | Consumer moment-of-need "Pay in N": NOT_NEEDED when the balance covers the bill; finances only the shortfall (day-0 part ≤ balance, rest auto-debited the day after salary); all-in APR = XIRR of the dated schedule incl. fee; 5 checks (salary stability, bill-pay discipline from due vs paid dates, category line, exposure cap on a ₹27.5k line, FOIR incl. existing EMIs); decline reasons + counter-offer (longer split / smaller amount) |
 | `unit_economics.py` | Paytm P&L: origination 2%, servicing 0.75%, NPA/fraud saved, retention LTV, ₹0 CAC; every assumption is returned |
@@ -89,8 +89,8 @@
 ## 4. Verified demo numbers (re-check these if you change the generators or the model)
 | Persona | Score | Decision | Key numbers |
 |---|---|---|---|
-| kirana_ramesh | 779 (PD 0.6%) | AUTO_APPROVED | ₹60,000 limit (750+ band, 38% of GMV, rounded down); default Flex 13% → expected ~89 days (max 180), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
-| electronics_priya | 668 (PD 4.0%) | APPROVED_FLEX_EDI | ₹65,000 (640+ band, 24%); default Flex 9% → expected ~89 days; Fixed **7** bounces vs Flex **0**; stress days 10 vs 5 → +16.7% survival |
+| kirana_ramesh | 779 (PD 0.6%) | AUTO_APPROVED | ₹60,000 limit (750+ band, 38% of GMV, rounded down); default Flex 12.5% → expected 92 days, avg ₹689.72/day ≤ fixed EDI ₹704.21; total cost Flex ₹63,454.16 vs Fixed ₹63,851.07 (incl. 2 expected bounces); 5% hits the 180-day max (priced conversion), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
+| electronics_priya | 668 (PD 4.0%) | APPROVED_FLEX_EDI | ₹65,000 (640+ band, 24%); default Flex 8.5% → expected 96 days, avg ₹725.66/day ≤ EDI ₹770.80; Fixed **7** bounces vs Flex **0** (last 30d); liquidity-stress days 10 vs 0; total cost Flex ₹69,663.76 vs Fixed ₹71,968.27 (11 expected bounces, 101 days) |
 | fraud_vikram | 303 (PD 96%) | REJECTED_FRAUD (graph flag AND score < 600 cut-off) | fraud 85/100, 36 loops, reciprocity 58%; no score tips, only the 90-day re-review path |
 | consumer_arjun | n/a | APPROVED (each of the 3 bills, from a fresh line) | balance ₹4,800 (persona data), line ₹27,500, disposable ₹20,503/mo, 9/9 bills on time. Electricity ₹12,000: ₹4,000 today + 2 × ₹4,060 → ₹120 fee · all-in APR ≈19.5% (XIRR; exact value depends on today vs next salary date). Flight ₹15,500 → ₹11,200 credit, ₹168 fee; Hospital ₹20,000 → ₹15,700 credit, ₹235.50 fee. Day-0 always leaves a reserve of min(₹500, 20% of balance). Outstanding principal amortises by the dated schedule. After accepting Electricity (balance ₹800), Flight is DECLINED on FOIR (~56%) with a longer-split counter-offer; the line then blocks the Hospital bill (exposure cap). ₹1,850 bill → NOT_NEEDED. ~2–5 ms server latency (profile rebuilt per call) |
 | economics (defaults) | n/a | n/a | ≈ ₹98.6 Cr annual net revenue |
@@ -124,3 +124,4 @@
 | 2026-12-18 | Claude | Wrote the handover from the requirements prompt | none |
 | 2026-12-18 | Claude | Built all phases 1–7. Calibrated the scorecard (PDO 22.5, base 660), fixed a persona race in the frontend (stale-response guard), RBAC panels locked for MERCHANT, verified via smoke test + headless E2E | none |
 | 2026-12-18 | Claude (F2 dev) | F2 round 2: XIRR APR, NOT_NEEDED, shortfall-only financing, consumer_loans exposure ledger, accept + KFS sheet, pre-approved auto-offer, decline reasons + counter-offers, bill due dates; 27 tests in `backend/tests/test_checkout.py` | see `qa/f2-checkout/dev_log.md` |
+| 2026-12-18 | Claude (F3 dev) | F3 round 2: one source of truth for Flex total (sim/KFS/offers), max-tenure conversion, slow-day carry-forward, cap ≥ floor 422, calibration avg ≤ EDI, same-basis days-to-repay, Trust Charter (API + Merchant tab + KFS), cost comparison; 46 tests in `test_flex_edi.py` | see `qa/f3-flex-edi/dev_log.md` |

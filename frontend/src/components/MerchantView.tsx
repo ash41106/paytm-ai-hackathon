@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import {
   BadgeCheck, Ban, Building2, CalendarClock, Gauge, Lightbulb, Repeat, Sparkles, TrendingDown, Wallet,
 } from 'lucide-react'
-import { api, inr, inrShort, pct } from '../api/client'
+import { api, ApiError, inr, inrShort, pct } from '../api/client'
 import type { Analysis, FlexSim, LenderId, MerchantId, Offer } from '../api/types'
 import { Badge, Card, Kpi, ScoreGauge } from './ui'
 import KfsModal from './KfsModal'
+import { CostCompare, MaxTenureWarning, TrustCharter } from './FlexParts'
 
 export default function MerchantView({ analysis, merchantId, onAccepted }: {
   analysis: Analysis; merchantId: MerchantId; onAccepted: () => void
@@ -17,17 +18,23 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
   const [flexPct, setFlexPct] = useState(a.flex_edi.inputs.flex_pct)
   const [sim, setSim] = useState<FlexSim>(a.flex_edi)
   const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
+  const [simErr, setSimErr] = useState<string | null>(null)
   const timer = useRef<number | undefined>(undefined)
+  const seq = useRef(0)
 
-  useEffect(() => { setSim(a.flex_edi); setFlexPct(a.flex_edi.inputs.flex_pct) }, [a])
+  useEffect(() => { setSim(a.flex_edi); setFlexPct(a.flex_edi.inputs.flex_pct); setSimErr(null) }, [a])
 
   const onSlide = (v: number) => {
     setFlexPct(v)
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => {
-      api.flexSim(merchantId, v).then(setSim).catch(() => undefined)
+      const id = ++seq.current
+      api.flexSim(merchantId, v)
+        .then((r) => { if (id === seq.current) { setSim(r); setSimErr(null) } })
+        .catch((e) => { if (id === seq.current) setSimErr(e instanceof ApiError ? e.message : String(e)) })
     }, 180)
   }
+  const vs = sim.vs_fixed
 
   return (
     <div className="space-y-5">
@@ -71,16 +78,33 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
                 <span className="text-xs text-slate-500">15%</span>
                 <span className="num w-16 rounded-lg bg-navy px-2 py-1 text-center text-sm font-bold text-white">{flexPct}%</span>
               </div>
+              {simErr && (
+                <div role="alert" className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
+                  Could not update the simulation ({simErr}). Figures below are for {sim.inputs.flex_pct}%.
+                </div>
+              )}
               <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
-                <Mini label="Est. daily deduction" value={inr(sim.avg_flex_deduction)} hint={`floor ₹${sim.inputs.floor} · cap ₹${sim.inputs.cap}`} />
-                <Mini label="Expected tenure" value={`~${sim.tenure.expected_days} days`} hint={`max ${sim.tenure.max_days} · interest ${inr(sim.tenure.expected_interest_inr)}`} />
-                <Mini label="Bounces (30d)" value={`${sim.summary.flex_bounces} vs ${sim.summary.fixed_bounces}`} hint="Flex vs Fixed EDI" good={sim.summary.flex_bounces < sim.summary.fixed_bounces} />
-                <Mini label="Penalties saved" value={inr(sim.summary.penalties_saved_inr)} hint={`${sim.summary.fixed_bounces} × ₹236 dishonour`} good />
+                <Mini label="Avg daily deduction" value={inr(sim.avg_flex_deduction, 2)}
+                  hint={`vs Fixed EDI ${inr(sim.fixed_edi, 2)} · cap ₹${sim.inputs.cap}`} good={vs.flex_avg_le_edi} />
+                <Mini label="Expected tenure" value={sim.hits_max_tenure ? `${sim.tenure.max_days}+${sim.max_tenure.conversion_days} days` : `${sim.tenure.expected_days} days`}
+                  hint={`max ${sim.tenure.max_days} · interest ${inr(sim.tenure.expected_interest_inr, 2)}`} warn={sim.hits_max_tenure} />
+                <Mini label="Bounces (last 30d)" value={`${sim.summary.flex_bounces} vs ${sim.summary.fixed_bounces}`} hint="Flex vs Fixed EDI" good={sim.summary.flex_bounces < sim.summary.fixed_bounces} />
+                <Mini label="Carried forward (30d)" value={inr(sim.summary.flex_carried_forward_inr, 2)}
+                  hint={`${sim.summary.flex_subfloor_days} slow day(s) · penalty ₹0`} />
               </div>
+              <MaxTenureWarning m={sim.max_tenure} />
+              <div data-testid="vs-fixed" className={`mt-3 rounded-lg px-3 py-2 text-xs ${vs.flex_avg_le_edi ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900'}`}>
+                {vs.text}
+              </div>
+              <CostCompare c={sim.cost_comparison} />
               <p className="mt-3 text-xs text-slate-500">
-                {sim.tenure.note} Recommended for you: {sim.default_flex_pct}%.{' '}
-                On a slow day you pay less, and on a zero-sales day you pay nothing. The Fixed EDI of {inr(sim.fixed_edi)}/day would bounce whenever settlement is below it.
+                {sim.tenure.note} Recommended for you: {sim.default_flex_pct}% (the largest share that keeps your average
+                daily deduction at or below the fixed EDI). Priced on {inr(sim.inputs.principal)} at the underwriting rate of {sim.inputs.apr_pct}% p.a.;
+                each lender's exact figures are in its KFS.
               </p>
+              <div className="mt-4 border-t border-slate-100 pt-3">
+                <TrustCharter items={sim.trust_charter} />
+              </div>
             </Card>
           )}
 
@@ -159,11 +183,11 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
   )
 }
 
-function Mini({ label, value, hint, good }: { label: string; value: string; hint?: string; good?: boolean }) {
+function Mini({ label, value, hint, good, warn }: { label: string; value: string; hint?: string; good?: boolean; warn?: boolean }) {
   return (
     <div className="rounded-xl bg-canvas px-3 py-2.5">
       <div className="text-[11px] font-medium uppercase text-slate-500">{label}</div>
-      <div className={`num text-lg font-bold ${good ? 'text-ok' : 'text-navy'}`}>{value}</div>
+      <div className={`num text-lg font-bold ${warn ? 'text-warn' : good ? 'text-ok' : 'text-navy'}`}>{value}</div>
       {hint && <div className="text-[11px] text-slate-400">{hint}</div>}
     </div>
   )
@@ -182,11 +206,11 @@ function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
       </div>
       <div className="num mt-2 text-4xl font-extrabold">{inr(a.approved_limit)}</div>
       <div className="mt-1 text-sm text-white/75">
-        Working capital · from {minApr}% p.a. · 90 days · no collateral · no paperwork
+        Working capital · from {minApr}% p.a. · {sim.tenure.expected_days}-day expected tenure · no collateral · no paperwork
         {maxLimit > a.approved_limit && <> · up to {inr(maxLimit)} with a seasonal-friendly lender</>}
       </div>
       <div className="mt-4 flex flex-wrap gap-2 text-xs">
-        <span className="chip bg-white/10 text-white"><Wallet className="h-3.5 w-3.5" /> Flex-EDI ≈ {inr(sim.avg_flex_deduction)}/day</span>
+        <span className="chip bg-white/10 text-white"><Wallet className="h-3.5 w-3.5" /> Flex-EDI avg {inr(sim.avg_flex_deduction)}/day (fixed EDI {inr(sim.fixed_edi)})</span>
         <span className="chip bg-white/10 text-white"><Repeat className="h-3.5 w-3.5" /> Auto-deducted from Soundbox settlement</span>
         <span className="chip bg-white/10 text-white"><CalendarClock className="h-3.5 w-3.5" /> 3-day free cooling-off</span>
       </div>

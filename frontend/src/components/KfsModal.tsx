@@ -3,6 +3,7 @@ import { CheckCircle2, Download, FileText, Printer, X } from 'lucide-react'
 import { api, ApiError, inr } from '../api/client'
 import type { Kfs, KfsAcceptResult, LenderId, MerchantId } from '../api/types'
 import { Spinner } from './ui'
+import { CostCompare, TrustCharter } from './FlexParts'
 
 export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAccepted }: {
   merchantId: MerchantId; lenderId: LenderId; flexPct: number; onClose: () => void; onAccepted: () => void
@@ -83,7 +84,9 @@ export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAcc
                 ['Sanctioned principal', inr(kfs.loan.principal_inr)],
                 ['Nominal interest rate', `${kfs.loan.nominal_interest_rate_pct}% p.a.`],
                 ['Annual Percentage Rate (APR, all-inclusive)', `${kfs.loan.annual_percentage_rate_pct}%`],
-                ['Tenure', `Expected ~${kfs.loan.expected_tenure_days} days · max ${kfs.loan.max_tenure_days} days`],
+                ['Tenure', kfs.loan.hits_max_tenure
+                  ? `Not repaid within the ${kfs.loan.max_tenure_days}-day maximum at this %: ${inr(kfs.loan.max_tenure_conversion.residual_inr, 2)} converts to a fixed EDI of ${inr(kfs.loan.max_tenure_conversion.conversion_edi_inr, 2)}/day for ${kfs.loan.max_tenure_conversion.conversion_days} days (total ${kfs.loan.expected_tenure_days} days)`
+                  : `Expected ${kfs.loan.expected_tenure_days} days · max ${kfs.loan.max_tenure_days} days`],
                 ['Tenure basis', kfs.loan.tenure_note],
                 ['Processing fee', `${inr(kfs.loan.processing_fee_inr, 2)} (${kfs.loan.processing_fee_note})`],
                 ['Total interest', inr(kfs.loan.total_interest_inr, 2)],
@@ -97,8 +100,17 @@ export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAcc
                 ['Revenue share', `${kfs.repayment.flex_edi_pct}% of daily settlement`],
                 ['Daily floor / cap', `${inr(kfs.repayment.daily_floor_inr)} / ${inr(kfs.repayment.daily_cap_inr)}`],
                 ['Zero-sales day', kfs.repayment.no_sales_day],
+                ['Slow day (below floor)', kfs.repayment.slow_day_rule],
+                ['Max share of a day\'s sales', `${kfs.repayment.max_share_of_daily_sales_pct}%`],
+                ['Average daily deduction', `${inr(kfs.repayment.avg_daily_deduction_inr, 2)} (fixed-EDI equivalent ${inr(kfs.repayment.fixed_edi_equivalent_inr, 2)})`],
                 ['Prepayment', kfs.repayment.prepayment],
               ]} />
+            </Section>
+            <Section title="B2. Total cost: Fixed EDI vs Flex-EDI (same lender, same principal and rate)">
+              <CostCompare c={kfs.loan.cost_vs_fixed_edi} compact />
+            </Section>
+            <Section title="B3. Trust Charter (binding terms of this loan)">
+              <TrustCharter items={kfs.trust_charter} title="Flex-EDI Trust Charter" />
             </Section>
             <Section title="C. Charges">
               <Grid rows={[['Penal charges', kfs.charges.penal_charges], ['Other charges', kfs.charges.other_charges]]} />

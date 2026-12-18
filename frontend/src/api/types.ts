@@ -131,36 +131,85 @@ export interface FlexDay {
   fixed_bounce_marker: number | null
   flex_deduction: number
   flex_shortfall: boolean
+  /** carried-forward floor shortfall after this day (no penalty; caught up on good days) */
+  flex_carried_forward: number
   fixed_outstanding: number
   flex_outstanding: number
   fixed_retained: number
   flex_retained: number
 }
 
+export interface CostSide {
+  principal: number
+  interest: number
+  expected_bounce_charges: number
+  expected_bounces: number
+  total: number
+  days_to_repay: number
+}
+
+export interface CostComparison {
+  basis: string
+  fixed: CostSide & { repaid_in_horizon: boolean }
+  flex: CostSide & { hits_max_tenure: boolean }
+  flex_saves_inr: number
+}
+
+export interface MaxTenure {
+  max_days: number
+  hits_max_tenure: boolean
+  residual_inr: number
+  conversion_days: number
+  conversion_edi_inr: number
+  conversion_interest_inr: number
+}
+
+export interface CharterItem { id: string; title: string; detail: string; proof: string; verified: boolean }
+
 export interface FlexSim {
   inputs: { principal: number; apr_pct: number; tenure_days: number; flex_pct: number; floor: number; cap: number }
+  /** Flex amount repayable (= tenure.expected_total_repayable = cost_comparison.flex.total) */
   total_repayable: number
-  /** merchant-calibrated Flex % whose expected tenure is near the stated tenure */
+  fixed_total_repayable: number
+  /** merchant-calibrated default: the largest % whose expected tenure is >= the stated tenure (avg/day <= fixed EDI) */
   default_flex_pct: number
-  tenure: { stated_days: number; expected_days: number; max_days: number; expected_interest_inr: number; expected_total_repayable: number; note: string }
+  calibration_rule: 'avg_le_edi' | 'fast_payer' | 'max_share'
+  max_share_pct: number
+  hits_max_tenure: boolean
+  max_tenure: MaxTenure
+  tenure: {
+    stated_days: number; expected_days: number; flex_phase_days: number; max_days: number
+    expected_interest_inr: number; expected_total_repayable: number; hits_max_tenure: boolean; note: string
+  }
+  cost_comparison: CostComparison
   fixed_edi: number
+  /** flex total / expected days, like-for-like with the fixed EDI */
   avg_flex_deduction: number
+  avg_flex_deduction_30d: number
+  vs_fixed: { avg_flex_per_day: number; fixed_edi: number; diff_per_day: number; flex_avg_le_edi: boolean; total_saving_inr: number; text: string }
+  backtest: { window_days: number; label: string; fixed_model_note: string }
   daily: FlexDay[]
+  trust_charter: CharterItem[]
   hypothetical: boolean
   summary: {
     fixed_bounces: number
     flex_bounces: number
+    flex_subfloor_days: number
+    flex_carried_forward_inr: number
+    flex_carry_outstanding_inr: number
     bounce_charge_inr: number
     penalties_saved_inr: number
     credit_score_hit_avoided_pts: number
     fixed_paid_30d: number
     flex_paid_30d: number
     fixed_days_to_repay: number
-    flex_days_to_repay: number | null
-    days_to_repay_diff: number | null
+    flex_days_to_repay: number
+    days_to_repay_diff: number
     fixed_stress_days: number
     flex_stress_days: number
-    merchant_survival_uplift_pct: number
+    stress_days_avoided: number
+    stress_days_avoided_pct: number
+    stress_day_definition: string
   }
 }
 
@@ -202,13 +251,20 @@ export interface Kfs {
     expected_tenure_days: number
     max_tenure_days: number
     tenure_note: string
+    hits_max_tenure: boolean
+    max_tenure_conversion: MaxTenure
     processing_fee_inr: number
     processing_fee_note: string
     total_interest_inr: number
     total_amount_payable_inr: number
+    cost_vs_fixed_edi: CostComparison
     net_disbursed_inr: number
   }
-  repayment: { mode: string; flex_edi_pct: number; daily_floor_inr: number; daily_cap_inr: number; no_sales_day: string; prepayment: string }
+  repayment: {
+    mode: string; flex_edi_pct: number; daily_floor_inr: number; daily_cap_inr: number; no_sales_day: string
+    max_share_of_daily_sales_pct: number; slow_day_rule: string; avg_daily_deduction_inr: number
+    fixed_edi_equivalent_inr: number; prepayment: string
+  }
   charges: { penal_charges: string; other_charges: string }
   cooling_off: { period_days: number; text: string }
   disbursal: { direct_bank_to_bank: boolean; text: string }
@@ -217,6 +273,7 @@ export interface Kfs {
     nodal_officer_lsp: { name: string; email: string; phone: string }
     escalation: string
   }
+  trust_charter: CharterItem[]
   data_privacy: string
   first_due_date: string
 }

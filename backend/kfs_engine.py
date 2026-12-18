@@ -31,8 +31,9 @@ DEFAULT_TENURE = 90
 
 def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool,
                decline_title: str | None = None,
-               tenure_for: Optional[Callable[[float, float], int]] = None) -> list[dict[str, Any]]:
-    """`tenure_for(principal, apr)` gives the expected Flex-EDI tenure; interest is priced on those days."""
+               plan_for: Optional[Callable[[float, float], dict]] = None) -> list[dict[str, Any]]:
+    """`plan_for(principal, apr)` is the Flex-EDI engine plan (flex_edi_engine.plan) at the calibrated default %;
+    the card's tenure and interest come from it, so they match the KFS and the simulator exactly."""
     seasonal = volatility > 0.6
     out = []
     for L in LENDERS:
@@ -42,8 +43,9 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
         principal = int(round(limit * factor / 5000) * 5000) if eligible else 0
         apr = round(base_apr + L["apr_adj"], 2)
         fee = round(principal * L["fee_pct"] / 100 * 1.18, 2)
-        days = tenure_for(principal, apr) if (tenure_for and principal) else DEFAULT_TENURE
-        interest = round(total_repayable(principal, apr, days) - principal, 2)
+        pl = plan_for(principal, apr) if (plan_for and principal) else None
+        days = pl["expected_days"] if pl else DEFAULT_TENURE
+        interest = pl["interest"] if pl else round(total_repayable(principal, apr, days) - principal, 2)
         out.append({
             "lender_id": L["id"], "lender_name": L["name"], "highlight": L["highlight"],
             "eligible": eligible, "min_score": min_score, "principal": principal, "apr_pct": apr,
@@ -58,16 +60,19 @@ def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud
     return sorted(out, key=lambda o: (not o["eligible"], o["apr_pct"]))
 
 
-def build_kfs(persona: dict, offer: dict, flex_pct: float, floor: float, cap: float, decision_id: str,
-              expected_days: int = DEFAULT_TENURE, max_days: int = 180) -> dict[str, Any]:
+def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[str, Any]:
+    """KFS for one lender offer. `sim` is flex_edi_engine.simulate() for this offer's principal and APR: the tenure,
+    interest, total payable, max-tenure conversion and Trust Charter are all taken from it (one source of truth)."""
     L = next(l for l in LENDERS if l["id"] == offer["lender_id"])
     principal = offer["principal"]
     fee = offer["processing_fee_inr"]
-    principal_ = offer["principal"]
-    interest = round(total_repayable(principal_, offer["apr_pct"], expected_days) - principal_, 2) if principal_ else 0.0
+    inp, ten, mt = sim["inputs"], sim["tenure"], sim["max_tenure"]
+    flex_pct, floor, cap = inp["flex_pct"], inp["floor"], inp["cap"]
+    expected_days, max_days = ten["expected_days"], ten["max_days"]
+    interest = ten["expected_interest_inr"]
     today = date.today()
     # APR including fees, the all-in annualised cost the RBI requires (simple-interest approximation)
-    all_in_apr = round((interest + fee) / max(principal - 0, 1) * 365 / expected_days * 100, 2) if principal else 0
+    all_in_apr = round((interest + fee) / max(principal, 1) * 365 / expected_days * 100, 2) if principal else 0
     return {
         "kfs_id": f"KFS-{offer['lender_id'].upper()[:4]}-{decision_id[-8:]}",
         "generated_on": today.isoformat(),
@@ -84,19 +89,26 @@ def build_kfs(persona: dict, offer: dict, flex_pct: float, floor: float, cap: fl
             "tenure_days": expected_days,
             "expected_tenure_days": expected_days,
             "max_tenure_days": max_days,
-            "tenure_note": (f"Expected ~{expected_days} days at {flex_pct}% of daily sales, based on your own 90-day "
-                            f"settlement history; interest is charged on the days actually used. Maximum {max_days} days: "
-                            f"any balance left then converts to a fixed EDI over 30 days."),
+            "tenure_note": ten["note"],
+            "hits_max_tenure": ten["hits_max_tenure"],
+            "max_tenure_conversion": mt,
             "processing_fee_inr": fee,
             "processing_fee_note": f"{offer['processing_fee_pct']}% + 18% GST, deducted upfront",
             "total_interest_inr": interest,
-            "total_amount_payable_inr": round(principal + interest, 2),
+            "total_amount_payable_inr": ten["expected_total_repayable"],
+            "cost_vs_fixed_edi": sim["cost_comparison"],
             "net_disbursed_inr": round(principal - fee, 2),
         },
         "repayment": {
             "mode": "Flex-EDI: a % of the daily Soundbox UPI settlement (pay-as-you-earn)",
             "flex_edi_pct": flex_pct, "daily_floor_inr": floor, "daily_cap_inr": cap,
             "no_sales_day": "No deduction on a day with zero settlement",
+            "max_share_of_daily_sales_pct": sim["max_share_pct"],
+            "slow_day_rule": (f"If {flex_pct:g}% of a day's sales is below the ₹{floor:g} floor, only {flex_pct:g}% is taken; "
+                              f"the gap is carried forward with no penalty and caught up on good days, never above "
+                              f"{sim['max_share_pct']:g}% of that day's sales or the ₹{cap:g} daily cap."),
+            "avg_daily_deduction_inr": sim["avg_flex_deduction"],
+            "fixed_edi_equivalent_inr": sim["fixed_edi"],
             "prepayment": "Allowed at any time; no foreclosure charge",
         },
         "charges": {
@@ -115,6 +127,7 @@ def build_kfs(persona: dict, offer: dict, flex_pct: float, floor: float, cap: fl
             "nodal_officer_lsp": {"name": "Paytm Lending GRO (Simulated)", "email": "lending.gro@paytm.example", "phone": "0120-4456456"},
             "escalation": "If unresolved in 30 days: RBI Integrated Ombudsman Scheme — cms.rbi.org.in",
         },
+        "trust_charter": sim["trust_charter"],
         "data_privacy": "Data is used only for the consented purpose (CREDIT_UW_90D) under the DPDP Act 2023. You can revoke consent at any time in the app.",
         "first_due_date": (today + timedelta(days=1)).isoformat(),
     }

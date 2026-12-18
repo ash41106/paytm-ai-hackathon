@@ -362,7 +362,8 @@ def test_flex_default_pct_lands_near_stated_tenure_and_interest_matches():
         sim = main._flex(mid, uw)
         t = sim["tenure"]
         assert sim["inputs"]["flex_pct"] == sim["default_flex_pct"]
-        assert t["expected_days"] <= fx.TARGET_TENURE_DAYS + 5 and t["max_days"] == fx.MAX_TENURE_DAYS
+        # calibrated to the largest % with tenure >= stated (avg deduction <= fixed EDI); the 0.5% grid lands within ~10 days
+        assert fx.TARGET_TENURE_DAYS <= t["expected_days"] <= fx.TARGET_TENURE_DAYS + 10 and t["max_days"] == fx.MAX_TENURE_DAYS
         assert t["expected_interest_inr"] == pytest.approx(
             fx.total_repayable(uw["limit"], uw["apr"], t["expected_days"]) - uw["limit"], abs=0.01)
     s = list(daily_settlements("electronics_priya").values)

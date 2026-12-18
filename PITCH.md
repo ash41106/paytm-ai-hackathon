@@ -10,7 +10,7 @@
 - **14-day dip forecaster** (Holt + day-of-week seasonality): it offers credit *before* the restock crunch.
 - **Moment-of-need checkout credit**: "Pay in 3" decided in under 150ms from salary-inflow stability and affordability.
 
-**3. Demo evidence (live, computed, not mocked).** Healthy kirana → score 784, ₹60K auto-approved. Seasonal electronics shop → fixed EDI bounces 7× in 30 days, Flex-EDI 0×, with a 23% survival uplift. Fraudster → fraud score 85/100, 36 loops, -113 pts, rejected with proof. Consumer checkout → approved at about 0.3ms server latency.
+**3. Demo evidence (live, computed, not mocked).** Healthy kirana → score 784, ₹60K auto-approved. Seasonal electronics shop → fixed EDI bounces 7× in 30 days, Flex-EDI 0×, 10 liquidity-stress days avoided and ₹2,305 lower total cost. Fraudster → fraud score 85/100, 36 loops, -113 pts, rejected with proof. Consumer checkout → approved at about 0.3ms server latency.
 
 **4. Why Paytm / why now.** The Soundbox base is a unique, real-time, first-party cash-flow dataset, and the settlement waterfall makes Flex-EDI collection automatic. No competitor without a Soundbox-scale merchant footprint can replicate this.
 
