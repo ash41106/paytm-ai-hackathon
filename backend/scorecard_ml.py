@@ -17,7 +17,7 @@ FEATURES = ["repeat_sales_share", "active_days_ratio", "cashflow_volatility_inde
             "trading_hours_consistency", "monthly_gmv_lakh", "reciprocity_ratio", "round_amount_ratio",
             "payer_concentration_index"]
 
-BASE_SCORE = 660          # anchor score for the mean training margin (the "average applicant")
+BASE_SCORE = 675          # score of the model's expected value (TreeSHAP bias): the "average applicant"
 PDO_FACTOR = 22.5 / math.log(2)  # 22.5 points to double the odds of repayment
 SCORE_MIN, SCORE_MAX = 300, 900
 
@@ -70,15 +70,16 @@ def _synthetic(n: int = 6000, seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
         rng.lognormal(math.log(0.7), 0.4, n),
         0.55 + 0.43 * rng.beta(5, 3, n),  # trading-hours overlap: real range ~0.6-0.97
         rng.lognormal(math.log(1.5), 0.7, n),
-        np.where(fraud, rng.uniform(0.3, 0.75, n), rng.beta(1, 40, n)),
-        np.where(fraud, rng.uniform(0.1, 0.6, n), rng.beta(1, 30, n)),
+        # genuine merchants still show some reciprocity (refunds, family P2P) and round amounts (rent, wholesale)
+        np.where(fraud, rng.uniform(0.3, 0.75, n), rng.beta(2, 40, n)),
+        np.where(fraud, rng.uniform(0.1, 0.6, n), rng.beta(2, 25, n)),
         np.where(fraud, rng.uniform(0.35, 0.85, n), rng.beta(2, 12, n)),
     ])
     r, a, v, tcv, pk, g, rc, rd, cc = X.T
     # Weights: cash-flow behaviour (repeat sales, active days, volatility) dominates; trading-hours regularity is a
     # weak secondary signal (0.4), as it only proxies how established the shop's routine is.
     logit = (-2.4 - 2.0 * (r - 0.55) - 5.0 * (a - 0.9) + 1.0 * (v - 0.45) + 0.15 * (tcv - 0.7)
-             - 0.4 * (pk - 0.8) - 0.35 * np.log(g / 1.5) + 5.5 * rc + 1.2 * rd + 1.5 * (cc - 0.15))
+             - 0.4 * (pk - 0.8) - 0.35 * np.log(g / 1.5) + 5.5 * np.maximum(0, rc - 0.10) + 1.2 * np.maximum(0, rd - 0.12) + 1.5 * (cc - 0.15))  # integrity signals penalise only suspicious levels
     y = (rng.random(n) < 1 / (1 + np.exp(-logit))).astype(int)
     return X, y
 
@@ -89,7 +90,7 @@ class Scorecard:
         self.mean_profile = X.mean(axis=0)
         if HAVE_XGB:
             import xgboost as xgb
-            self.model = xgb.XGBClassifier(n_estimators=250, max_depth=3, learning_rate=0.05, subsample=0.9,
+            self.model = xgb.XGBClassifier(n_estimators=250, max_depth=3, learning_rate=0.05, subsample=0.9, min_child_weight=25, reg_lambda=10,
                                            monotone_constraints=(-1, -1, 1, 1, -1, -1, 1, 1, 1), random_state=7,
                                            eval_metric="logloss", n_jobs=1)
             self.model.fit(X, y)
@@ -166,8 +167,24 @@ class Scorecard:
             reasons.append({"feature": "score_clip", "points": score - unclipped, "value": None, "label": lbl,
                             "text": f"{score - unclipped:+d} pts: {lbl}"})
         return {"score": score, "base_score": BASE_SCORE, "probability_of_default": round(pd_, 4),
-                "reason_codes": reasons, "model_version": self.version, "train_auc": self.train_auc,
+                "reason_codes": reasons, "merchant_reason_codes": merchant_view(reasons), "model_version": self.version, "train_auc": self.train_auc,
                 "explainer": "XGBoost TreeSHAP (exact, additive)" if HAVE_XGB else "Occlusion attribution + residual"}
+
+
+INTEGRITY = ("reciprocity_ratio", "round_amount_ratio", "payer_concentration_index")
+
+
+def merchant_view(reasons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merchant-facing rows: cash-flow drivers first, then one merged "Clean transaction pattern" row when all
+    integrity signals are non-negative, then rounding/clip. Sums are preserved (full detail stays in reason_codes)."""
+    tech = [r for r in reasons if r["value"] is None]
+    integ = [r for r in reasons if r["feature"] in INTEGRITY]
+    cash = [r for r in reasons if r["value"] is not None and r["feature"] not in INTEGRITY]
+    if integ and all(r["points"] >= 0 for r in integ):
+        n = sum(r["points"] for r in integ)
+        integ = [{"feature": "clean_pattern", "points": n, "value": None, "label": "Clean transaction pattern",
+                  "text": f"{n:+d} pts: Clean transaction pattern"}] if n else []
+    return cash + integ + tech
 
 
 def to_vector(feats: dict[str, float], fraud: dict[str, Any]) -> np.ndarray:
@@ -341,7 +358,7 @@ def counterfactuals(sc: Scorecard, feats: dict[str, float], fraud: dict[str, Any
             continue
         ns, nl, d_apr = _tip(sc, x, {i: v1}, score, limit, gi)
         d_score = ns - score
-        if d_score <= 0:
+        if d_score <= 0 and not (low_gmv and nl > 0):  # on the low-GMV path a limit unlock is the goal
             continue
         changes_all[i] = v1
         if d_score < MIN_TIP_POINTS and nl <= limit:

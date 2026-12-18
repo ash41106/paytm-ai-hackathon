@@ -38,7 +38,7 @@ PERSONAS: dict[str, dict[str, Any]] = {
         "business": "VM Traders & Enterprises", "city": "Noida, Uttar Pradesh",
         "category": "General Trading", "upi": "vm.traders@paytm",
         "pan": "CXVPM9034L", "mobile": "+919990011223", "soundbox_id": "SBX-NOI-771930",
-        "tagline": "Circular-Trading Fraudster",
+        "tagline": "General trading merchant",
     },
     "consumer_arjun": {
         "id": "consumer_arjun", "type": "consumer", "name": "Arjun Mehta",

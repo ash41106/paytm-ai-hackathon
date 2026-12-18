@@ -151,9 +151,11 @@ def append_audit(event_type: str, subject: str, *, model_version: str | None = N
 
 
 def recent_decision(event_type: str, subject: str, score: int | None, decision: str | None,
-                    within_s: float = 60) -> str | None:
-    """decision_id of an identical event (same subject, score, decision) logged in the last `within_s` seconds."""
-    since = (_now() - timedelta(seconds=within_s)).isoformat()
+                    within_s: float | None = None) -> str | None:
+    """decision_id of an identical event (same subject, score, decision) logged in the last `within_s` seconds,
+    or since 00:00 UTC today when within_s is None."""
+    since = (_now() - timedelta(seconds=within_s)).isoformat() if within_s else \
+        _now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     with _conn() as c:
         r = c.execute("SELECT decision_id FROM audit_logs WHERE event_type=? AND subject=? AND score IS ? AND decision IS ?"
                       " AND created_at >= ? ORDER BY id DESC LIMIT 1", (event_type, subject, score, decision, since)).fetchone()

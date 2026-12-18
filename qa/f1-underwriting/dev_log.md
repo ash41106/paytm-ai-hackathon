@@ -20,3 +20,12 @@
 - Vacuous tests made deterministic; added tests for driver ranking, training range/weight, low-GMV tips, trivial tip, fraud wording (30 tests).
 - weekend_vs_weekday_ratio removed (was never a model input). Logging one audit row per decision shown is documented as deliberate (main.py), with 60 s dedupe.
 - Demo numbers: Ramesh 794 / ₹60K AUTO_APPROVED, Priya 685 / ₹75K APPROVED_FLEX_EDI (7 fixed vs 0 flex bounces), Vikram 499 REJECTED_FRAUD.
+
+## Round 3 fixes (after score 87/100)
+- No integrity cliff: genuine merchants are trained with organic reciprocity (Beta(2,40)) and round amounts (Beta(2,25)), and the label penalises only reciprocity above 10% and round amounts above 12%. XGBoost is regularised (min_child_weight=25, reg_lambda=10), which removes the step jumps. Ramesh: 0% → 3% round amounts or reciprocity moves the score by 0–1 pts; Vikram is still REJECTED_FRAUD. BASE_SCORE is 675 (the model's expected value).
+- The API adds `scorecard.merchant_reason_codes`: cash-flow drivers first, then one merged "Clean transaction pattern" row when all integrity signals are non-negative, then rounding/clip. The rows still sum to the score. The Merchant tab uses it; the Risk tab and `reason_codes` keep the full per-feature detail.
+- Neutral persona label ("Vikram: VM Traders · Noida") and tagline "General trading merchant".
+- Audit dedupe: one UNDERWRITING_DECISION row per subject per unchanged (score, decision) per UTC day; any change is logged immediately.
+- Low-GMV path: the GMV-growth tip is kept when it unlocks a limit, even if the score does not move.
+- Tests: 36 (new: integrity near-neutral ×2, merged merchant view, negative integrity rows kept separate, daily dedupe, neutral label; deterministic clip test).
+- Demo numbers: Ramesh 755 / ₹60K AUTO_APPROVED, Priya 675 / ₹65K APPROVED_FLEX_EDI (7 fixed vs 0 flex bounces), Vikram 577 REJECTED_FRAUD.

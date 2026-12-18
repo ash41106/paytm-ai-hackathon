@@ -86,9 +86,9 @@
 ## 4. Verified demo numbers (re-check these if you change the generators or the model)
 | Persona | Score | Decision | Key numbers |
 |---|---|---|---|
-| kirana_ramesh | 794 | AUTO_APPROVED | ₹60,000 limit (38% band, rounded down), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
-| electronics_priya | 685 | APPROVED_FLEX_EDI | ₹75,000 (28% band, rounded down); Fixed **7** bounces vs Flex **0**; +20.0% survival |
-| fraud_vikram | 499 | REJECTED_FRAUD | fraud 85/100, 36 loops, reciprocity 58%, "-105 pts"; no score tips, only the 90-day re-review path |
+| kirana_ramesh | 755 | AUTO_APPROVED | ₹60,000 limit (38% band, rounded down), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
+| electronics_priya | 675 | APPROVED_FLEX_EDI | ₹65,000 (24% band, rounded down); Fixed **7** bounces vs Flex **0**; +20.0% survival |
+| fraud_vikram | 577 | REJECTED_FRAUD (fraud flag, independent of score) | fraud 85/100, 36 loops, reciprocity 58%; no score tips, only the 90-day re-review path |
 | consumer_arjun | n/a | APPROVED (all 3 bills) | about 0.1–6ms server latency |
 | economics (defaults) | n/a | n/a | ≈ ₹98.6 Cr annual net revenue |
 

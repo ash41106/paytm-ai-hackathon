@@ -27,6 +27,7 @@ def test_reason_points_sum_exactly_to_score(mid):
     sr = _uw(mid)["score"]
     assert sr["base_score"] == BASE_SCORE
     assert sr["base_score"] + sum(r["points"] for r in sr["reason_codes"]) == sr["score"]
+    assert sr["base_score"] + sum(r["points"] for r in sr["merchant_reason_codes"]) == sr["score"]
 
 
 def test_base_anchored_to_model_expected_value_no_constant_offset():
@@ -60,27 +61,27 @@ def test_trading_hours_inside_training_range_and_weak():
     assert sc.score_vector(hi) - sc.score_vector(lo) <= 15
 
 
-def test_clipping_is_its_own_row():
-    feats = _profile(repeat=0.0, active=0.3, vol=3.0, cv=3.0, hours=0.0, gmv=20000)
-    fraud = {"reciprocity_ratio": 0.9, "round_amount_ratio": 0.9, "payer_concentration_index": 0.95,
-             "is_fraud_flagged": True, "evidence": []}
-    sr = get_scorecard().evaluate(feats, fraud)
-    assert sr["base_score"] + sum(r["points"] for r in sr["reason_codes"]) == sr["score"]
+def test_clipping_is_its_own_row(monkeypatch):
+    import scorecard_ml
+    monkeypatch.setattr(scorecard_ml, "BASE_SCORE", 100)  # force the unclipped score below the 300 floor
+    sr = get_scorecard().evaluate(compute_features("fraud_vikram"), analyze_fraud("fraud_vikram"))
     assert sr["score"] == 300
-    assert any(r["feature"] == "score_clip" and r["points"] > 0 for r in sr["reason_codes"])
+    clip = [r for r in sr["reason_codes"] if r["feature"] == "score_clip"]
+    assert len(clip) == 1 and clip[0]["points"] > 0 and "floor" in clip[0]["label"].lower()
+    assert sr["base_score"] + sum(r["points"] for r in sr["reason_codes"]) == 300
 
 
 # ---------------- demo numbers (HANDOVER section 4) ----------------
 def test_demo_ramesh():
     uw = _uw("kirana_ramesh")
-    assert uw["score"]["score"] == 794
+    assert uw["score"]["score"] == 755
     assert uw["decision"] == "AUTO_APPROVED" and uw["limit"] == 60000
 
 
 def test_demo_priya():
     uw = _uw("electronics_priya")
-    assert 680 <= uw["score"]["score"] <= 710
-    assert uw["decision"] == "APPROVED_FLEX_EDI" and uw["limit"] == 75000
+    assert 660 <= uw["score"]["score"] <= 700
+    assert uw["decision"] == "APPROVED_FLEX_EDI" and uw["limit"] == 65000
 
 
 def test_demo_vikram():
@@ -252,7 +253,7 @@ def test_analyze_payload_and_audit_dedupe(consented):
     a = consented.get("/api/merchant/kirana_ramesh/analyze").json()
     b = consented.get("/api/merchant/kirana_ramesh/analyze").json()
     rows_after = consented.get("/api/risk/audit-logs", headers={"X-Role": "RISK_OFFICER"}).json()["chain"]
-    assert rows_after["valid"] and rows_after["rows"] == rows_before + 1
+    assert rows_after["valid"] and rows_after["rows"] == rows_before + 1  # same decision same day: one row
     assert a["decision_id"] == b["decision_id"]
     assert a["approved_limit"] == 60000 and a["base_apr_pct"] is not None
     sc = a["scorecard"]
@@ -262,11 +263,11 @@ def test_analyze_payload_and_audit_dedupe(consented):
 
 
 def test_low_gmv_tips_only_unlock_a_limit_and_no_apr():
-    f = _profile(repeat=0.7, active=0.98, vol=0.2, cv=0.3, hours=0.9, gmv=25000)
+    f = _profile(repeat=0.7, active=0.98, vol=0.2, cv=0.3, hours=0.9, gmv=28000)
     uw = main.underwrite_profile(f, CLEAN_FRAUD)
     assert uw["decision"] == "DECLINED_LOW_GMV"
     tips = counterfactuals(get_scorecard(), f, CLEAN_FRAUD, uw["score"]["score"], 0, uw["decision"])
-    assert tips
+    assert "monthly_gmv_lakh" in {t["feature"] for t in tips}
     for t in tips:
         assert t["limit_delta_inr"] > 0 and t["apr_delta_pct"] == 0.0 and "APR" not in t["text"]
 
@@ -283,3 +284,44 @@ def test_fraud_summary_matches_evidence():
     assert "in round amounts" not in s
     assert f"{uw['fraud']['round_amount_ratio'] * 100:.0f}% of collections are round-figure" in s
     assert f"{uw['fraud']['reciprocity_ratio'] * 100:.0f}%" in s
+
+
+@pytest.mark.parametrize("signal", ["round_amount_ratio", "reciprocity_ratio"])
+def test_small_integrity_shares_are_near_neutral(signal):
+    f, fr = compute_features("kirana_ramesh"), analyze_fraud("kirana_ramesh")
+    sc = get_scorecard()
+    s0 = sc.evaluate(f, {**fr, signal: 0.0})["score"]
+    s3 = sc.evaluate(f, {**fr, signal: 0.03})["score"]
+    assert abs(s0 - s3) <= 8
+    assert _uw("fraud_vikram")["decision"] == "REJECTED_FRAUD"
+
+
+def test_merchant_view_merges_clean_pattern_after_cash_flow():
+    sr = _uw("kirana_ramesh")["score"]
+    rows = sr["merchant_reason_codes"]
+    feats = [r["feature"] for r in rows]
+    assert "clean_pattern" in feats
+    assert not set(feats) & {"round_amount_ratio", "reciprocity_ratio", "payer_concentration_index"}
+    i = feats.index("clean_pattern")
+    assert all(r["value"] is not None for r in rows[:i])  # cash-flow drivers come first
+    full = {r["feature"] for r in sr["reason_codes"]}
+    assert {"round_amount_ratio", "reciprocity_ratio"} & full  # full detail kept for the Risk view / API
+
+
+def test_merchant_view_keeps_negative_integrity_rows_separate():
+    rows = _uw("fraud_vikram")["score"]["merchant_reason_codes"]
+    assert any(r["feature"] == "reciprocity_ratio" and r["points"] < 0 for r in rows)
+
+
+def test_audit_dedupe_is_daily_and_logs_changes():
+    import database as db
+    db.init_db()
+    a = db.append_audit("UNDERWRITING_DECISION", "x***@upi", score=700, decision="AUTO_APPROVED")
+    assert db.recent_decision("UNDERWRITING_DECISION", "x***@upi", 700, "AUTO_APPROVED") == a
+    assert db.recent_decision("UNDERWRITING_DECISION", "x***@upi", 701, "AUTO_APPROVED") is None
+    assert db.recent_decision("UNDERWRITING_DECISION", "x***@upi", 700, "DECLINED_SCORE") is None
+
+
+def test_persona_label_is_neutral():
+    from data_generator import PERSONAS as P
+    assert "fraud" not in P["fraud_vikram"]["tagline"].lower()

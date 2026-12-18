@@ -72,6 +72,8 @@ export interface Scorecard {
   base_score: number
   probability_of_default: number
   reason_codes: ReasonCode[]
+  /** merchant-facing rows: integrity signals merged into one 'Clean transaction pattern' row; same sum */
+  merchant_reason_codes: ReasonCode[]
   model_version: string
   train_auc: number
   explainer: string

@@ -135,7 +135,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
           <Card title="Why this score" icon={<Sparkles className="h-4 w-4 text-cyan" />}
             right={<span className="text-[11px] text-slate-400">Base {a.scorecard.base_score}</span>}>
             <ul className="space-y-1.5 text-sm">
-              {a.scorecard.reason_codes.map((r) => (
+              {a.scorecard.merchant_reason_codes.map((r) => (
                 <li key={r.feature} className="flex justify-between gap-3">
                   <span className={r.value === null ? 'italic text-slate-400' : 'text-slate-600'}>{r.label}</span>
                   <span className={`num font-semibold ${r.points >= 0 ? 'text-ok' : 'text-bad'}`}>{r.points > 0 ? '+' : ''}{r.points}</span>

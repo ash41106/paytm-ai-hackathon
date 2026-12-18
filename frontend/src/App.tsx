@@ -13,7 +13,7 @@ import { ErrorBox, Spinner } from './components/ui'
 const MERCHANTS: { id: MerchantId; label: string; sub: string }[] = [
   { id: 'kirana_ramesh', label: 'Ramesh', sub: 'Healthy Kirana · Gurugram' },
   { id: 'electronics_priya', label: 'Priya', sub: 'Seasonal Electronics · Jaipur' },
-  { id: 'fraud_vikram', label: 'Vikram', sub: 'Circular-Trade Fraudster · Noida' },
+  { id: 'fraud_vikram', label: 'Vikram', sub: 'VM Traders · Noida' },
 ]
 
 const TABS = [
