@@ -147,7 +147,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
 
       <div className="grid gap-5 xl:grid-cols-2">
         <Card title="90-day cash flow + 14-day dip forecast" icon={<TrendingDown className="h-4 w-4 text-cyan" />}
-          right={fc.crunch_detected ? <Badge tone="warn">Crunch {shortDate(fc.crunch_start)} → {shortDate(fc.crunch_end)}</Badge> : <Badge tone="ok">No crunch</Badge>}>
+          right={fc.crunch_detected && fc.crunch_start && fc.crunch_end ? <Badge tone="warn">Crunch {shortDate(fc.crunch_start)} → {shortDate(fc.crunch_end)}</Badge> : <Badge tone="ok">No crunch</Badge>}>
           <ResponsiveContainer width="100%" height={300}>
             <ComposedChart data={cashData} margin={{ left: 4, right: 8 }}>
               <defs>
@@ -160,7 +160,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
               <XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 10 }} minTickGap={24} />
               <YAxis tickFormatter={(v) => inrShort(Number(v))} tick={{ fontSize: 10 }} width={56} />
               <Tooltip formatter={(v, n) => [Array.isArray(v) ? `${money(v[0])} – ${money(v[1])}` : money(v), String(n)]} labelFormatter={(l) => String(l)} />
-              {fc.crunch_detected && <ReferenceArea x1={fc.crunch_start} x2={fc.crunch_end} fill="#F59E0B" fillOpacity={0.18} stroke="#F59E0B" strokeDasharray="3 3"
+              {fc.crunch_detected && fc.crunch_start && fc.crunch_end && <ReferenceArea x1={fc.crunch_start} x2={fc.crunch_end} fill="#F59E0B" fillOpacity={0.18} stroke="#F59E0B" strokeDasharray="3 3"
                 label={{ value: `Gap ${inrShort(fc.crunch_gap_inr)}`, position: 'insideTop', fontSize: 11, fill: '#B45309' }} />}
               <ReferenceLine y={fc.baseline_daily} stroke="#94A3B8" strokeDasharray="4 4" />
               <Area type="monotone" dataKey="actual" name="Daily settlement" stroke="#002970" fill="url(#gAct)" strokeWidth={1.5} />
@@ -169,6 +169,18 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
             </ComposedChart>
           </ResponsiveContainer>
           <div className="mt-1 text-xs text-slate-500">{fc.message} · <i>{fc.method}</i></div>
+          {fc.backtest && (
+            <div data-testid="forecast-backtest" className="mt-1 text-xs text-slate-600">
+              Historical accuracy: WAPE {fc.backtest.wape_pct}% over {fc.backtest.origins} rolling 14-day backtests · P10–P90 band covered {fc.backtest.coverage_p10_p90_pct}% of actual days
+              {fc.festivals_in_horizon.length > 0 && <> · festivals in horizon: {fc.festivals_in_horizon.join(', ')} (bands widened)</>}
+            </div>
+          )}
+          {fc.committed_outflows.length > 0 && (
+            <div className="mt-1 text-[11px] text-slate-500">
+              Committed payments: {fc.committed_outflows.map((c) => `${c.date.slice(5)} ${c.payee_masked} ${inr(c.amount)}`).join(' · ')}
+              {fc.cash_model && <> · opening cash proxy {inr(fc.cash_model.opening_cash_proxy_inr)}, buffer {inr(fc.cash_model.min_buffer_inr)}</>}
+            </div>
+          )}
         </Card>
 
         <Card title="Policy: expected default rate by score band" icon={<BarChart3 className="h-4 w-4 text-cyan" />}

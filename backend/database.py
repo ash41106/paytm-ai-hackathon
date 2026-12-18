@@ -105,6 +105,23 @@ def init_db() -> None:
             created_at TEXT NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS ux_sanction_active ON merchant_sanctions(merchant_id) WHERE status = 'ACTIVE';
+        CREATE TABLE IF NOT EXISTS nudge_consent (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id TEXT NOT NULL,
+            purpose_code TEXT NOT NULL DEFAULT 'CREDIT_OFFER_NUDGE',
+            status TEXT NOT NULL CHECK (status IN ('GRANTED','REVOKED')),
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS nudges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            merchant_id TEXT NOT NULL,
+            crunch_start TEXT NOT NULL,
+            send_on TEXT NOT NULL,
+            channels TEXT NOT NULL,
+            amount_inr REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (merchant_id, crunch_start)
+        );
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -415,3 +432,37 @@ def cancel_sanctions(merchant_id: str) -> int:
     with _lock, _conn() as c:
         return c.execute("UPDATE merchant_sanctions SET status = 'CANCELLED' WHERE merchant_id = ? AND status = 'ACTIVE'",
                          (merchant_id,)).rowcount
+
+
+NUDGE_PURPOSE = "CREDIT_OFFER_NUDGE"
+
+
+def set_nudge_consent(subject_id: str, grant: bool) -> dict[str, Any]:
+    """Marketing/nudge consent is SEPARATE from the underwriting consent (DPDP purpose limitation)."""
+    with _lock, _conn() as c:
+        c.execute("INSERT INTO nudge_consent (subject_id, purpose_code, status, created_at) VALUES (?,?,?,?)",
+                  (subject_id, NUDGE_PURPOSE, "GRANTED" if grant else "REVOKED", _now().isoformat()))
+    append_audit(f"NUDGE_CONSENT_{'GRANTED' if grant else 'REVOKED'}", subject_id, details={"purpose_code": NUDGE_PURPOSE})
+    return nudge_consent_status(subject_id)
+
+
+def nudge_consent_status(subject_id: str) -> dict[str, Any]:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT status, created_at FROM nudge_consent WHERE subject_id = ? ORDER BY id DESC LIMIT 1",
+                      (subject_id,)).fetchone()
+    return {"subject_id": subject_id, "purpose_code": NUDGE_PURPOSE, "granted": bool(r and r["status"] == "GRANTED"),
+            "updated_at": r["created_at"] if r else None}
+
+
+def last_nudge(merchant_id: str) -> str | None:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT send_on FROM nudges WHERE merchant_id = ? ORDER BY send_on DESC LIMIT 1", (merchant_id,)).fetchone()
+    return r["send_on"] if r else None
+
+
+def schedule_nudge(merchant_id: str, crunch_start: str, send_on: str, channels: list[str], amount: float) -> bool:
+    """Idempotent per merchant + crunch window."""
+    with _lock, _conn() as c:
+        cur = c.execute("INSERT OR IGNORE INTO nudges (merchant_id, crunch_start, send_on, channels, amount_inr, created_at) "
+                        "VALUES (?,?,?,?,?,?)", (merchant_id, crunch_start, send_on, json.dumps(channels), amount, _now().isoformat()))
+        return cur.rowcount == 1

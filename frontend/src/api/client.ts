@@ -49,10 +49,13 @@ export const api = {
     request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}), ...(apr_pct ? { apr_pct } : {}) }),
   flexCollections: (merchant_id: MerchantId) =>
     request<CollectionsRun>('POST', '/api/flex-edi/collections/run', { merchant_id }),
-  kfs: (id: MerchantId, lender: LenderId, flex_pct: number, lang: 'en' | 'hi' = 'en') =>
-    request<Kfs>('GET', `/api/kfs/${id}/${lender}?flex_pct=${flex_pct}&lang=${lang}`),
-  acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number, cooling_off_acknowledged: boolean, kfs_sha256: string) =>
-    request<KfsAcceptResult>('POST', '/api/kfs/accept', { merchant_id, lender_id, flex_pct, cooling_off_acknowledged, kfs_sha256 }),
+  kfs: (id: MerchantId, lender: LenderId, flex_pct: number | null, lang: 'en' | 'hi' = 'en', amount?: number) =>
+    request<Kfs>('GET', `/api/kfs/${id}/${lender}?lang=${lang}${flex_pct !== null ? `&flex_pct=${flex_pct}` : ''}${amount ? `&amount=${amount}` : ''}`),
+  acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number | null, cooling_off_acknowledged: boolean, kfs_sha256: string, amount_inr?: number) =>
+    request<KfsAcceptResult>('POST', '/api/kfs/accept', {
+      merchant_id, lender_id, cooling_off_acknowledged, kfs_sha256,
+      ...(flex_pct !== null ? { flex_pct } : {}), ...(amount_inr ? { amount_inr } : {}),
+    }),
   checkoutPreapproved: () => request<CheckoutPreapproved>('GET', '/api/checkout/preapproved?user_id=consumer_arjun'),
   checkout: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments = 3) =>
     request<CheckoutResult>('POST', '/api/checkout/evaluate', { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments }),

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -21,7 +21,9 @@ import flex_edi_engine
 import kfs_engine
 import unit_economics
 from data_generator import DAYS, PERSONAS, START_DATE, daily_settlements, get_transactions
-from feature_engine import compute_features, forecast_14d
+from feature_engine import compute_features
+from forecast_engine import forecast_14d
+import forecast_engine
 from fraud_graph import analyze_fraud
 from scorecard_ml import apr_for, counterfactuals, decide, get_scorecard
 from security import (RateLimitMiddleware, SecurityHeadersMiddleware, get_role, mask_upi, masked_profile,
@@ -85,6 +87,7 @@ class KfsAccept(Strict):
     flex_pct: Optional[float] = Field(None, ge=5, le=15)
     cooling_off_acknowledged: bool
     kfs_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")  # the hash of the KFS the borrower was shown
+    amount_inr: Optional[int] = Field(None, ge=5000, le=500000)  # a right-sized amount below the limit (proactive offer)
 
 
 ConsumerId = Literal["consumer_arjun"]
@@ -241,6 +244,7 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
         "counterfactuals": cfs,
         "offers": offers,
         "forecast": forecast_14d(merchant_id),
+        "proactive_offer": _offer_plan(merchant_id, uw, flex_view),
         "flex_edi": flex_view,
         "priced_lender_id": priced["lender_id"] if priced else None,
         "active_sanction": db.active_sanction(merchant_id),
@@ -266,7 +270,8 @@ def _plan_fn(mid: str):
     return lambda p, apr: flex_edi_engine.plan(s, p, apr, flex_edi_engine.calibrate_flex_pct(s, p, apr))
 
 
-def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: str = "en") -> dict:
+def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: str = "en",
+             amount: Optional[int] = None) -> dict:
     uw = _underwrite(merchant_id)
     offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
                                    uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
@@ -275,16 +280,30 @@ def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], lang: 
     offer = next(o for o in offers if o["lender_id"] == lender_id)
     if not offer["eligible"]:
         raise HTTPException(status_code=409, detail=f"Not eligible with this lender: {offer['ineligible_reason']}")
+    if amount is not None:
+        if amount > offer["principal"] or amount % 1000:
+            raise HTTPException(status_code=422, detail=f"amount must be a multiple of ₹1,000 and at most ₹{offer['principal']:,}")
+        offer = {**offer, "principal": amount,
+                 "processing_fee_inr": round(amount * offer["processing_fee_pct"] / 100 * 1.18, 2)}
     persona = {**PERSONAS[merchant_id], "upi_masked": mask_upi(PERSONAS[merchant_id]["upi"])}
-    sim = flex_edi_engine.simulate(_settlements(merchant_id), offer["principal"], offer["apr_pct"],
-                                   flex_edi_engine.TARGET_TENURE_DAYS, flex_pct)
+    hist = _settlements(merchant_id)
+
+    def within_cap(pct: float) -> bool:
+        q = flex_edi_engine.plan(hist, offer["principal"], offer["apr_pct"], pct)
+        return kfs_engine.all_in_apr(offer["principal"], q["interest"], offer["processing_fee_inr"],
+                                     q["expected_days"]) <= kfs_engine.APR_CAP_ALL_IN
+    if flex_pct is None:  # default: the calibrated %, stepped down (longer tenure, lower APR) until within the cap
+        flex_pct = flex_edi_engine.calibrate_flex_pct(hist, offer["principal"], offer["apr_pct"])
+        while flex_pct > flex_edi_engine.FLEX_MIN and not within_cap(flex_pct):
+            flex_pct -= flex_edi_engine.FLEX_STEP
+    sim = flex_edi_engine.simulate(hist, offer["principal"], offer["apr_pct"], flex_edi_engine.TARGET_TENURE_DAYS, flex_pct)
     # the lender's fee is fixed: a Flex % whose shorter tenure pushes the all-in APR over the cap is not offered
     t = sim["tenure"]
     if kfs_engine.all_in_apr(offer["principal"], t["expected_interest_inr"], offer["processing_fee_inr"],
                              t["expected_days"]) > kfs_engine.APR_CAP_ALL_IN:
         raise HTTPException(status_code=409, detail=f"At {sim['inputs']['flex_pct']}% the all-in APR with this lender would "
-                                                    f"exceed {kfs_engine.APR_CAP_ALL_IN:g}%; choose at most "
-                                                    f"{offer['max_flex_pct']}% or another lender")
+                                                    f"exceed {kfs_engine.APR_CAP_ALL_IN:g}%; choose a lower % "
+                                                    f"(longer tenure), a larger amount or another lender")
     return kfs_engine.build_kfs(persona, offer, sim, lang=lang)
 
 
@@ -315,11 +334,12 @@ def flex_collections_run(body: CollectionsRun, role: str = Depends(require_role(
 
 @app.get("/api/kfs/{merchant_id}/{lender_id}")
 def kfs_get(merchant_id: MerchantId, lender_id: Literal["hero_fincorp", "aditya_birla", "smfg_india"],
-            flex_pct: Optional[float] = None, lang: Literal["en", "hi"] = "en"):
+            flex_pct: Optional[float] = None, lang: Literal["en", "hi"] = "en",
+            amount: Optional[int] = Query(None, ge=5000, le=500000)):
     if flex_pct is not None and not 5 <= flex_pct <= 15:
         raise HTTPException(status_code=422, detail="flex_pct must be between 5 and 15")
     require_consent(merchant_id)
-    return _kfs_for(merchant_id, lender_id, flex_pct, lang)
+    return _kfs_for(merchant_id, lender_id, flex_pct, lang, amount)
 
 
 @app.post("/api/kfs/accept")
@@ -334,7 +354,7 @@ def kfs_accept(body: KfsAccept):
         return {**existing, "idempotent_replay": True,
                 "message": f"You already have an active sanction ({existing['sanction_id']}) with {existing['lender_name']}; "
                            f"no second loan was created."}
-    kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct)
+    kfs = _kfs_for(body.merchant_id, body.lender_id, body.flex_pct, amount=body.amount_inr)
     if kfs["kfs_sha256"] != body.kfs_sha256:
         raise HTTPException(status_code=409, detail={"code": "KFS_CHANGED", "message": "The terms changed since you viewed "
                                                      "the KFS. Please review the updated KFS before accepting.",
@@ -464,6 +484,58 @@ def economics(body: EconomicsRequest):
 def risk_fraud_graph(merchant_id: MerchantId, role: str = Depends(require_role("RISK_OFFICER"))):
     require_consent(merchant_id)
     return analyze_fraud(merchant_id)
+
+
+def _offer_plan(mid: str, uw: dict, sim: dict) -> dict:
+    from datetime import datetime, timezone
+    hour_ist = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).hour
+    s = _settlements(mid)
+    apr = sim["inputs"]["apr_pct"]
+    return forecast_engine.offer_plan(forecast_14d(mid), uw["limit"], sim["inputs"]["flex_pct"],
+                                      sum(s) / len(s) if s else 0.0, db.active_sanction(mid) is not None,
+                                      db.nudge_consent_status(mid)["granted"], db.last_nudge(mid), hour_ist,
+                                      repay_days_fn=lambda amt, pct: flex_edi_engine.plan(s, amt, apr, pct)["expected_days"])
+
+
+class NudgeConsent(Strict):
+    subject_id: MerchantId
+    action: Literal["grant", "revoke"]
+
+
+@app.post("/api/consent/nudge")
+def nudge_consent(body: NudgeConsent):
+    return db.set_nudge_consent(body.subject_id, body.action == "grant")
+
+
+@app.get("/api/consent/nudge/{subject_id}")
+def nudge_consent_get(subject_id: MerchantId):
+    return db.nudge_consent_status(subject_id)
+
+
+@app.get("/api/forecast/{merchant_id}/backtest")
+def forecast_backtest(merchant_id: MerchantId, role: str = Depends(require_role("RISK_OFFICER"))):
+    require_consent(merchant_id)
+    f = forecast_14d(merchant_id)
+    return {"merchant_id": merchant_id, "backtest": f["backtest"], "method": f["method"],
+            "festivals_in_horizon": f["festivals_in_horizon"], "festival_uplift": f.get("festival_uplift")}
+
+
+@app.post("/api/merchant/{merchant_id}/nudge/schedule")
+def nudge_schedule(merchant_id: MerchantId, role: str = Depends(require_role("RISK_OFFICER"))):
+    """The daily offer job (run by ops): applies every suppression rule, then schedules at most one nudge per crunch."""
+    require_consent(merchant_id)
+    uw = _underwrite(merchant_id)
+    plan = _offer_plan(merchant_id, uw, _flex(merchant_id, uw))
+    created = False
+    d = plan["delivery"]
+    if plan["show_offer"] and d and d["channels"]:
+        created = db.schedule_nudge(merchant_id, forecast_14d(merchant_id)["crunch_start"], d["send_on"], d["channels"],
+                                    plan["offer"]["amount_inr"])
+        if created:
+            db.append_audit("NUDGE_SCHEDULED", mask_upi(PERSONAS[merchant_id]["upi"]), decision="NUDGE",
+                            reason_codes=[plan["offer"]["headline"]],
+                            details={"send_on": d["send_on"], "channels": d["channels"], "amount": plan["offer"]["amount_inr"]})
+    return {**plan, "scheduled": created}
 
 
 @app.get("/api/risk/review-queue")
