@@ -29,13 +29,35 @@ def test_reason_points_sum_exactly_to_score(mid):
     assert sr["base_score"] + sum(r["points"] for r in sr["reason_codes"]) == sr["score"]
 
 
-def test_residual_is_labelled_calibration_offset_not_interactions():
+def test_base_anchored_to_model_expected_value_no_constant_offset():
     for mid in PERSONAS:
         rows = {r["feature"]: r for r in _uw(mid)["score"]["reason_codes"]}
         assert "interaction_residual" not in rows
-        if "calibration_offset" in rows:
-            assert "calibration offset" in rows["calibration_offset"]["label"].lower()
-            assert abs(rows["calibration_offset"]["points"]) <= 15
+        assert abs(rows.get("calibration_offset", {"points": 0})["points"]) <= 2  # rounding only
+
+
+def test_driver_ranking_ramesh_is_cash_flow_led():
+    rows = [r for r in _uw("kirana_ramesh")["score"]["reason_codes"] if r["value"] is not None]
+    top3 = [r["feature"] for r in rows[:3]]
+    top5 = [r["feature"] for r in rows[:5]]
+    assert "trading_hours_consistency" not in top5
+    assert {"active_days_ratio", "cashflow_volatility_index", "repeat_sales_share"} <= set(top5)
+    th = next(r for r in rows if r["feature"] == "trading_hours_consistency")
+    assert abs(th["points"]) <= 10 and len(top3) == 3
+
+
+def test_trading_hours_inside_training_range_and_weak():
+    from scorecard_ml import _synthetic
+    X, _ = _synthetic()
+    col = X[:, 4]
+    v = compute_features("kirana_ramesh")["trading_hours_consistency"]
+    assert np.percentile(col, 5) < v < np.percentile(col, 99)
+    sc = get_scorecard()
+    from scorecard_ml import to_vector
+    base = to_vector(compute_features("kirana_ramesh"), analyze_fraud("kirana_ramesh"))
+    lo, hi = base.copy(), base.copy()
+    lo[4], hi[4] = 0.8, 1.0
+    assert sc.score_vector(hi) - sc.score_vector(lo) <= 15
 
 
 def test_clipping_is_its_own_row():
@@ -44,14 +66,14 @@ def test_clipping_is_its_own_row():
              "is_fraud_flagged": True, "evidence": []}
     sr = get_scorecard().evaluate(feats, fraud)
     assert sr["base_score"] + sum(r["points"] for r in sr["reason_codes"]) == sr["score"]
-    if sr["score"] == 300:
-        assert any(r["feature"] == "score_clip" for r in sr["reason_codes"])
+    assert sr["score"] == 300
+    assert any(r["feature"] == "score_clip" and r["points"] > 0 for r in sr["reason_codes"])
 
 
 # ---------------- demo numbers (HANDOVER section 4) ----------------
 def test_demo_ramesh():
     uw = _uw("kirana_ramesh")
-    assert uw["score"]["score"] == 784
+    assert uw["score"]["score"] == 794
     assert uw["decision"] == "AUTO_APPROVED" and uw["limit"] == 60000
 
 
@@ -139,10 +161,11 @@ def test_declined_score_tips_reach_cutoff_or_are_multi_step():
     fraud = {**CLEAN_FRAUD, "payer_concentration_index": 0.4}
     uw = main.underwrite_profile(feats, fraud)
     score = uw["score"]["score"]
-    if uw["decision"] != "DECLINED_SCORE":
-        pytest.skip(f"profile scored {score}, not a score decline")
+    assert uw["decision"] == "DECLINED_SCORE"
     tips = counterfactuals(get_scorecard(), feats, fraud, score, 0, uw["decision"])
+    assert tips
     for t in tips:
+        assert t["apr_delta_pct"] == 0.0
         assert t["reaches_cutoff"] or t["multi_step"]
         if not t["multi_step"]:
             assert t["new_score"] >= CUTOFF
@@ -153,7 +176,7 @@ def _profile(repeat, active, vol, cv, hours, gmv, txns=1500):
     return {"monthly_gmv": gmv, "gmv_90d": gmv * 3, "txn_count_90d": txns, "unique_payers": 300,
             "active_days": int(active * 90), "active_days_ratio": active, "repeat_sales_share": repeat,
             "repeat_customer_share": repeat / 3, "avg_ticket_size": 300.0, "ticket_cv": cv,
-            "trading_hours_consistency": hours, "weekend_vs_weekday_ratio": 1.0, "cashflow_volatility_index": vol}
+            "trading_hours_consistency": hours, "cashflow_volatility_index": vol}
 
 
 def _daily(values):
@@ -236,3 +259,27 @@ def test_analyze_payload_and_audit_dedupe(consented):
     assert sc["base_score"] + sum(r["points"] for r in sc["reason_codes"]) == sc["score"]
     v = consented.get("/api/merchant/fraud_vikram/analyze").json()
     assert v["decision"] == "REJECTED_FRAUD" and v["counterfactuals"] == [] and v["base_apr_pct"] is None
+
+
+def test_low_gmv_tips_only_unlock_a_limit_and_no_apr():
+    f = _profile(repeat=0.7, active=0.98, vol=0.2, cv=0.3, hours=0.9, gmv=25000)
+    uw = main.underwrite_profile(f, CLEAN_FRAUD)
+    assert uw["decision"] == "DECLINED_LOW_GMV"
+    tips = counterfactuals(get_scorecard(), f, CLEAN_FRAUD, uw["score"]["score"], 0, uw["decision"])
+    assert tips
+    for t in tips:
+        assert t["limit_delta_inr"] > 0 and t["apr_delta_pct"] == 0.0 and "APR" not in t["text"]
+
+
+def test_no_trivial_active_days_tip_for_daily_merchant():
+    uw = _uw("kirana_ramesh")  # 88/90 days
+    tips = counterfactuals(get_scorecard(), uw["features"], uw["fraud"], uw["score"]["score"], uw["limit"], uw["decision"])
+    assert all(t["feature"] != "active_days_ratio" for t in tips)
+
+
+def test_fraud_summary_matches_evidence():
+    uw = _uw("fraud_vikram")
+    s = uw["rejection"]["summary"]
+    assert "in round amounts" not in s
+    assert f"{uw['fraud']['round_amount_ratio'] * 100:.0f}% of collections are round-figure" in s
+    assert f"{uw['fraud']['reciprocity_ratio'] * 100:.0f}%" in s

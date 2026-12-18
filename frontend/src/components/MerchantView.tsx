@@ -219,7 +219,6 @@ function RejectionCard({ a }: { a: Analysis }) {
           <Mini label="Closed loops" value={String(a.fraud.cycle_count)} />
         </div>
       )}
-      {r && <p className="mt-4 text-xs text-slate-500">{r.appeal}</p>}
     </div>
   )
 }

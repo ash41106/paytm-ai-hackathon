@@ -61,11 +61,6 @@ def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAY
             overlaps.append(float(np.minimum(dist / dist.sum(), overall).sum()))
         trading_hours_consistency = float(np.mean(overlaps)) if overlaps else 0.0
 
-    is_we = daily_vals.index.day_of_week >= 5
-    weekday_mean = float(daily_vals[~is_we].mean()) if (~is_we).any() else 0.0
-    weekend_mean = float(daily_vals[is_we].mean()) if is_we.any() else 0.0
-    weekend_vs_weekday_ratio = _safe_ratio(weekend_mean, weekday_mean, 1.0)
-
     dmean = float(daily_vals.mean()) if len(daily_vals) else 0.0
     dstd = float(daily_vals.std()) if len(daily_vals) >= 2 else float("nan")
     cashflow_volatility_index = min(MAX_VOLATILITY, _safe_ratio(dstd, dmean, MAX_VOLATILITY))
@@ -82,7 +77,6 @@ def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAY
         "avg_ticket_size": round(avg_ticket, 2),
         "ticket_cv": round(ticket_cv, 4),
         "trading_hours_consistency": round(trading_hours_consistency, 4),
-        "weekend_vs_weekday_ratio": round(weekend_vs_weekday_ratio, 4),
         "cashflow_volatility_index": round(cashflow_volatility_index, 4),
     }
 

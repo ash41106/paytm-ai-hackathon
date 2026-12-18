@@ -10,3 +10,13 @@
 - Reason rows: "Model calibration offset (incl. rounding)" and a separate "Score floor/ceiling adjustment" row; UI shows all rows plus a total line.
 - Audit: identical UNDERWRITING_DECISION (subject, score, decision) within 60 s reuses the earlier decision id.
 - Demo numbers changed: Priya 691/₹80K -> 697/₹75K, Vikram 489 -> 495 (HANDOVER §4 and README updated). Ramesh unchanged 784/₹60K.
+
+## Round 2 fixes (after score 81/100)
+- Model retrained: trading_hours_consistency drawn from its real range (0.55 + 0.43·Beta(5,3), Ramesh 0.898 inside p5–p99), weight cut 1.2 → 0.4; repeat sales 1.2 → 2.0, volatility 0.5 → 1.0, round-amount 2.0 → 1.2. Trading hours is now +3 pts for Ramesh; active days, volatility and repeat sales are in his top 5.
+- Base anchored to the TreeSHAP expected value (bias), so the rows sum to the score with only a ±1 "Rounding" row; the constant −10 offset row is gone.
+- DECLINED_LOW_GMV: only tips that unlock a limit, no APR deltas. Any non-approved decision gets no APR deltas.
+- Trivial tips dropped: active-days tip skipped at ≥95% active; tips that don't raise the limit need ≥8 pts.
+- Fraud summary quotes the round-figure share separately (no "in round amounts" overclaim); appeal shown once (rejection-card footer removed); grievance address labelled a demo placeholder.
+- Vacuous tests made deterministic; added tests for driver ranking, training range/weight, low-GMV tips, trivial tip, fraud wording (30 tests).
+- weekend_vs_weekday_ratio removed (was never a model input). Logging one audit row per decision shown is documented as deliberate (main.py), with 60 s dedupe.
+- Demo numbers: Ramesh 794 / ₹60K AUTO_APPROVED, Priya 685 / ₹75K APPROVED_FLEX_EDI (7 fixed vs 0 flex bounces), Vikram 499 REJECTED_FRAUD.

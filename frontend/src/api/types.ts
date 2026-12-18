@@ -45,7 +45,6 @@ export interface Features {
   ticket_cv: number
   /** week-to-week overlap of the hour-of-day sales pattern (0-1) */
   trading_hours_consistency: number
-  weekend_vs_weekday_ratio: number
   cashflow_volatility_index: number
 }
 

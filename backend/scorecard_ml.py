@@ -68,15 +68,17 @@ def _synthetic(n: int = 6000, seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
         np.clip(rng.beta(12, 1.5, n), 0.3, 1.0),
         rng.lognormal(math.log(0.45), 0.5, n),
         rng.lognormal(math.log(0.7), 0.4, n),
-        rng.beta(6, 4, n),
+        0.55 + 0.43 * rng.beta(5, 3, n),  # trading-hours overlap: real range ~0.6-0.97
         rng.lognormal(math.log(1.5), 0.7, n),
         np.where(fraud, rng.uniform(0.3, 0.75, n), rng.beta(1, 40, n)),
         np.where(fraud, rng.uniform(0.1, 0.6, n), rng.beta(1, 30, n)),
         np.where(fraud, rng.uniform(0.35, 0.85, n), rng.beta(2, 12, n)),
     ])
     r, a, v, tcv, pk, g, rc, rd, cc = X.T
-    logit = (-2.4 - 1.2 * (r - 0.55) - 5.0 * (a - 0.9) + 0.5 * (v - 0.45) + 0.15 * (tcv - 0.7)
-             - 1.2 * (pk - 0.6) - 0.35 * np.log(g / 1.5) + 5.5 * rc + 2.0 * rd + 1.5 * (cc - 0.15))
+    # Weights: cash-flow behaviour (repeat sales, active days, volatility) dominates; trading-hours regularity is a
+    # weak secondary signal (0.4), as it only proxies how established the shop's routine is.
+    logit = (-2.4 - 2.0 * (r - 0.55) - 5.0 * (a - 0.9) + 1.0 * (v - 0.45) + 0.15 * (tcv - 0.7)
+             - 0.4 * (pk - 0.8) - 0.35 * np.log(g / 1.5) + 5.5 * rc + 1.2 * rd + 1.5 * (cc - 0.15))
     y = (rng.random(n) < 1 / (1 + np.exp(-logit))).astype(int)
     return X, y
 
@@ -99,7 +101,12 @@ class Scorecard:
             self.version = "pulsecredit-gbc-occlusion-v1.3"
         from sklearn.metrics import roc_auc_score
         self.train_auc = round(float(roc_auc_score(y, self._pd(X))), 4)
-        self.expected_margin = float(np.mean(self._margin(X)))
+        # Anchor: the model's own expected value (TreeSHAP bias) scores BASE_SCORE, so feature rows sum to the score.
+        self.expected_margin = self._shap_bias(X[:1]) if HAVE_XGB else float(np.mean(self._margin(X)))
+
+    def _shap_bias(self, x: np.ndarray) -> float:
+        import xgboost as xgb
+        return float(self.model.get_booster().predict(xgb.DMatrix(x), pred_contribs=True)[0][-1])
 
     # ---- raw model outputs ----
     def _pd(self, X: np.ndarray) -> np.ndarray:
@@ -120,7 +127,7 @@ class Scorecard:
             import xgboost as xgb
             c = self.model.get_booster().predict(xgb.DMatrix(x.reshape(1, -1)), pred_contribs=True)[0]
             feats = np.asarray(c[:-1], dtype=float)
-            return feats, (margin - self.expected_margin) - float(feats.sum()), "Model calibration offset"
+            return feats, (margin - self.expected_margin) - float(feats.sum()), "Rounding"
         feats = np.zeros(len(FEATURES))
         for i in range(len(FEATURES)):
             z = x.copy()
@@ -151,7 +158,7 @@ class Scorecard:
         # remainder row absorbs the constant offset plus per-row rounding, so base + rows == unclipped score
         offset = unclipped - BASE_SCORE - sum(r["points"] for r in reasons)
         if offset:
-            lbl = f"{remainder_label} (incl. rounding)"
+            lbl = remainder_label
             reasons.append({"feature": "calibration_offset", "points": int(offset), "value": None, "label": lbl,
                             "text": f"{int(offset):+d} pts: {lbl}"})
         if score != unclipped:
@@ -231,9 +238,10 @@ def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[s
         rejection = {
             "title": "Application not approved: circular-trading risk",
             "summary": (f"{fraud['reciprocity_ratio'] * 100:.0f}% of your 90-day UPI volume comes from accounts that you pay back "
-                        f"within 24 hours, in round amounts. This does not reflect genuine sales, so lenders cannot extend credit on it."),
+                        f"within 24 hours, and {fraud['round_amount_ratio'] * 100:.0f}% of collections are round-figure amounts. "
+                        f"This does not reflect genuine sales, so lenders cannot extend credit on it."),
             "evidence": list(fraud.get("evidence", [])),
-            "appeal": f"{REVIEW_PATH} Grievance: lending.gro@paytm.example",
+            "appeal": f"{REVIEW_PATH} Grievance Redressal Officer: gro@lender.example (demo placeholder)",
         }
     elif thin:
         decision = "DECLINED_THIN_FILE"
@@ -271,7 +279,7 @@ def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[s
 
 
 # ---------------- Counterfactual limit-boost advisor ----------------
-MIN_TIP_POINTS = 5
+MIN_TIP_POINTS = 8  # a tip that does not raise the limit must be worth at least this many points
 WINDOW = 90
 
 
@@ -285,7 +293,7 @@ _CF: list[tuple[str, Any, Any, int]] = [
     ("repeat_sales_share", lambda v: min(0.9, v + 0.10),
      lambda v0, v1: f"Lift sales from repeat customers from {v0 * 100:.0f}% to {v1 * 100:.0f}% over the next 90 days "
                     f"(Soundbox loyalty cashback)", 90),
-    ("active_days_ratio", lambda v: _rolling(v, 1.0, 30),
+    ("active_days_ratio", lambda v: v if v >= 0.95 else _rolling(v, 1.0, 30),  # skip if already ~daily
      lambda v0, v1: f"Collect on your Soundbox every day for the next 30 days (90-day active share {v0 * 100:.0f}% → {v1 * 100:.0f}%)", 30),
     ("cashflow_volatility_index", lambda v: v * 0.8,
      lambda v0, v1: f"Steadier daily collections over the next 90 days (volatility {v0:.2f} → {v1:.2f}) by routing "
@@ -322,7 +330,8 @@ def counterfactuals(sc: Scorecard, feats: dict[str, float], fraud: dict[str, Any
         return []
     x = to_vector(feats, fraud)
     gi = FEATURES.index("monthly_gmv_lakh")
-    declined = score < CUTOFF
+    declined = decision not in (None, "AUTO_APPROVED", "APPROVED_FLEX_EDI") or score < CUTOFF
+    low_gmv = decision == "DECLINED_LOW_GMV"
     tips, changes_all = [], {}
     for name, fn, text, horizon in _CF:
         i = FEATURES.index(name)
@@ -342,6 +351,8 @@ def counterfactuals(sc: Scorecard, feats: dict[str, float], fraud: dict[str, Any
             "limit_delta_inr": max(0, nl - limit), "apr_delta_pct": round(d_apr, 1) if not declined else 0.0,
             "reaches_cutoff": ns >= CUTOFF, "multi_step": False,
         })
+    if low_gmv:  # the blocker is GMV: only tips that actually unlock a limit
+        return _finish([t for t in tips if t["limit_delta_inr"] > 0])
     if declined:
         tips = [t for t in tips if t["reaches_cutoff"]]
         if not tips and changes_all:
@@ -354,6 +365,10 @@ def counterfactuals(sc: Scorecard, feats: dict[str, float], fraud: dict[str, Any
                     "horizon_days": 90, "score_delta": ns - score, "new_score": ns, "limit_delta_inr": max(0, nl - limit),
                     "apr_delta_pct": 0.0, "reaches_cutoff": ns >= CUTOFF, "multi_step": True,
                 }]
+    return _finish(tips)
+
+
+def _finish(tips: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for t in tips:
         t["text"] = (f"{t['action']} to unlock +{t['score_delta']} pts"
                      + (f", +₹{t['limit_delta_inr']:,} higher limit" if t["limit_delta_inr"] > 0 else "")

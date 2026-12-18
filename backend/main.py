@@ -142,7 +142,8 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
                                    fraud["is_fraud_flagged"], decline_title=(uw["rejection"] or {}).get("title"))
     reasons_txt = [r["text"] for r in sr["reason_codes"]]
     subject = mask_upi(persona["upi"])
-    # dedupe: a refresh of the same decision within 60 s reuses the logged row instead of spamming the chain
+    # By design every credit decision SHOWN to a borrower is logged (RBI digital-lending audit trail: the reason codes
+    # the merchant saw must be reproducible). A refresh of the same decision within 60 s reuses the logged row.
     did = db.recent_decision("UNDERWRITING_DECISION", subject, sr["score"], uw["decision"], within_s=60)
     if did is None:
         did = db.append_audit("UNDERWRITING_DECISION", subject, model_version=sr["model_version"],

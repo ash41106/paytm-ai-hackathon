@@ -53,8 +53,8 @@ flowchart LR
 ## Demo personas (deterministic seeds)
 | Persona | Profile | Engine outcome |
 |---|---|---|
-| **Ramesh**, Gurugram kirana | ₹1.66L/mo GMV, 73% of sales from repeat customers, 88/90 days | Score **784** → auto-approved **₹60,000** |
-| **Priya**, Jaipur electronics | ₹2.8L/mo, 2.2× festive spike then -40% | Score **697** → ₹75K Flex-EDI: **7 fixed bounces → 0** |
+| **Ramesh**, Gurugram kirana | ₹1.66L/mo GMV, 73% of sales from repeat customers, 88/90 days | Score **794** → auto-approved **₹60,000** |
+| **Priya**, Jaipur electronics | ₹2.8L/mo, 2.2× festive spike then -40% | Score **685** → ₹75K Flex-EDI: **7 fixed bounces → 0** |
 | **Vikram**, Noida "trader" | ₹3.2L/mo, 58% from a 5-handle loop | Fraud **85/100**, **36 loops**, **-113 pts** → rejected |
 | **Arjun**, Bengaluru salaried | ₹55k salary, ₹4,800 balance | "Pay in 3" approved in **<1 ms** server time |
 
