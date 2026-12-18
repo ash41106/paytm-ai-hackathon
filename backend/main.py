@@ -122,12 +122,25 @@ class CheckoutReset(Strict):
 
 
 class EconomicsRequest(Strict):
+    scenario: Literal["bear", "base", "bull"] = "base"
     active_soundbox_merchants: int = Field(3_000_000, ge=1000, le=20_000_000)
     eligible_pct: float = Field(35, gt=0, le=100)
     offer_conversion_pct: float = Field(12, gt=0, le=100)
-    avg_loan_ticket_inr: float = Field(75000, ge=5000, le=1_000_000)
-    flex_edi_npa_reduction_bps: float = Field(180, ge=0, le=550)
-    fraud_graph_prevention_pct: float = Field(85, ge=0, le=100)
+    avg_loan_ticket_inr: float = Field(62_500, ge=5000, le=500_000)
+    tenure_days: float = Field(93, ge=7, le=365)
+    repeat_pct: float = Field(50, ge=0, le=100)
+    apr_pct: float = Field(23.31, ge=10, le=36)
+    lender_fee_pct: float = Field(2.21, ge=0, le=5)
+    fee_share_pct: float = Field(60, ge=0, le=100)
+    interest_share_pct: float = Field(8, ge=0, le=50)
+    collection_fee_pct: float = Field(0.5, ge=0, le=3)
+    bridge_share_pct: float = Field(10, ge=0, le=100)
+    dlg_pct: float = Field(3, ge=0, le=5)  # RBI DLG cap 5%
+    lgd_pct: float = Field(65, ge=0, le=100)
+    pd_multiplier: float = Field(1.0, gt=0, le=5)
+    flex_loss_reduction_pct: float = Field(20, ge=0, le=60)
+    cost_to_serve_inr: float = Field(500, ge=0, le=5000)
+    fraud_graph_prevention_pct: float = Field(85, ge=0, le=100)  # illustrative section only
 
 
 # ---------------- core pipeline ----------------
@@ -620,7 +633,27 @@ def checkout_reset(body: CheckoutReset, user: Optional[dict] = Depends(current_u
 
 @app.post("/api/economics/simulate")
 def economics(body: EconomicsRequest):
-    return unit_economics.simulate(**body.model_dump())
+    p = body.model_dump()
+    scenario = p.pop("scenario")
+    return unit_economics.simulate(p, get_scorecard().pd_at, scenario)
+
+
+@app.get("/api/economics/defaults")
+def economics_defaults():
+    """Defaults sourced from the live demo book (F3–F6): ticket = mean approved limit, tenure = mean expected Flex
+    tenure at the priced lender, APR / fee = mean priced lender terms."""
+    rows = []
+    for mid in ("kirana_ramesh", "electronics_priya"):
+        uw = _underwrite(mid)
+        offers = kfs_engine.offer_menu(uw["score"]["score"], uw["limit"], apr_for(uw["score"]["score"]),
+                                       uw["features"]["cashflow_volatility_index"], uw["fraud"]["is_fraud_flagged"],
+                                       plan_for=_plan_fn(mid))
+        o = next(x for x in offers if x["eligible"] and "Lowest all-in APR" in x["badges"])
+        rows.append((uw["limit"], o["tenure_days"], o["apr_pct"], o["processing_fee_pct"] * 1.18))
+    n = len(rows)
+    return {"avg_loan_ticket_inr": round(sum(r[0] for r in rows) / n), "tenure_days": round(sum(r[1] for r in rows) / n),
+            "apr_pct": round(sum(r[2] for r in rows) / n, 2), "lender_fee_pct": round(sum(r[3] for r in rows) / n, 2),
+            "source": "mean of the demo book (Ramesh, Priya) at their priced lenders"}
 
 
 @app.get("/api/risk/fraud-graph")

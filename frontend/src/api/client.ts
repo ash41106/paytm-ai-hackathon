@@ -110,6 +110,7 @@ export const api = {
       { user_id: 'consumer_arjun', approval_id: r1.approval_id }, STAFF_2)
   },
   economics: (input: EconomicsInput) => request<Economics>('POST', '/api/economics/simulate', input),
+  economicsDefaults: () => request<Partial<EconomicsInput> & { source: string }>('GET', '/api/economics/defaults'),
   fraudGraph: (id: MerchantId) => request<FraudGraph>('GET', `/api/risk/fraud-graph?merchant_id=${id}`),
   merchantForecast: (id: MerchantId, opening_cash?: number) =>
     request<{ forecast: Forecast; proactive_offer: ProactiveOffer }>('GET', `/api/merchant/${id}/forecast${opening_cash !== undefined ? `?opening_cash=${opening_cash}` : ''}`),

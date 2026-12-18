@@ -1,97 +1,195 @@
-"""Paytm's direct P&L as an LSP: fee income, NBFC loss savings, Soundbox retention LTV and ₹0 CAC.
+"""Paytm's P&L as LSP + distributor for PulseCredit loans: honest per-loan and annual unit economics.
 
-The assumptions are listed in the response so judges can check every rupee.
+Who pays what (all inside the borrower's all-in APR, which the KFS caps at 36%):
+* the borrower pays the LENDER interest (APR) and a processing fee (0 on Bridge loans: waived by the lender);
+* the lender pays PAYTM a distribution fee = a share of that processing fee + a share of the interest collected,
+  and a collection/servicing fee on amounts collected through the Soundbox settlement split;
+* Paytm bears: cost-to-serve per loan, scoring compute, and the DLG (default loss guarantee) payout up to dlg_pct
+  of the portfolio (RBI DLG cap: 5%). Loans are off Paytm's balance sheet EXCEPT that DLG exposure.
+Losses = Σ band share × band PD (from the live scorecard, annualised PD scaled to the tenure) × LGD × (1 − Flex effect).
+Fraud-loss prevention and Soundbox retention are ILLUSTRATIVE, not part of net revenue.
 """
 from __future__ import annotations
 
 from typing import Any
 
-CR = 1e7  # ₹1 crore
+CR = 1e7
+DLG_CAP_PCT = 5.0
+APR_CAP_PCT = 36.0
+# approved-book mix by score band (HYPOTHESIS, to be validated on the live book); bands from scorecard_ml.POLICY
+DEFAULT_BAND_MIX = {"750+": 0.30, "720+": 0.25, "680+": 0.20, "640+": 0.15, "600+": 0.10}
+# cost-to-serve split (₹ per loan) for the default total; scaled proportionally to the input total
+CTS_SPLIT = {"KYC / video-KYC": 60, "e-sign + e-stamp": 35, "Bureau pulls": 40, "Mandate (UPI-Autopay) set-up": 25,
+             "Nudges (push + Soundbox voice)": 10, "Collections ops": 150, "Customer support": 120, "Cloud + monitoring": 60}
+SCORING_COST_PER_ELIGIBLE = 6.0          # ₹ / eligible merchant / year (compute + bureau refresh)
+SCENARIOS = {
+    "bear": {"offer_conversion_pct": 0.7, "pd_multiplier": 1.5, "flex_loss_reduction_pct": 0.0, "cost_to_serve_inr": 1.3,
+             "fee_share_pct": 0.8, "interest_share_pct": 0.8},
+    "base": {},
+    "bull": {"offer_conversion_pct": 1.25, "pd_multiplier": 0.8, "flex_loss_reduction_pct": 1.25, "cost_to_serve_inr": 0.85,
+             "fee_share_pct": 1.1, "interest_share_pct": 1.1},
+}
+TORNADO_LEVERS = ("avg_loan_ticket_inr", "tenure_days", "apr_pct", "lender_fee_pct", "fee_share_pct", "interest_share_pct",
+                  "collection_fee_pct", "offer_conversion_pct", "pd_multiplier", "lgd_pct", "dlg_pct", "cost_to_serve_inr",
+                  "flex_loss_reduction_pct", "repeat_pct")
 
-ORIGINATION_FEE = 0.020         # 2.0% of disbursed volume
-SERVICING_FEE = 0.0075          # 0.75% of repaid volume
-LOAN_CYCLES_PER_YEAR = 3        # 90-day working-capital loans, renewed
-BASE_NPA = 0.060                # traditional fixed-EDI MSME book
-FRAUD_ATTEMPT_RATE = 0.025      # share of applications showing GMV-inflation / circular trading
-SOUNDBOX_RENT = 125             # ₹ / month
-BASE_LIFETIME_MONTHS = 18
-RETENTION_MULT = 2.4
-TRAD_CONVERSION = 0.035         # conversion of a traditional, form-heavy lending funnel
-UNDERWRITING_COST_PER_MERCHANT = 6.0  # ₹ / scored merchant / year (compute + bureau pings)
+
+def band_pds(pd_at) -> dict[str, float]:
+    """Annual PD per band at the band's mid-score, from the live scorecard's PD curve."""
+    floors = [750, 720, 680, 640, 600]
+    mids = {"750+": 775, "720+": 735, "680+": 700, "640+": 660, "600+": 620}
+    return {b: float(pd_at(mids[b])) for b in mids if int(b[:3]) in floors}
 
 
-def simulate(active_soundbox_merchants: int, eligible_pct: float, offer_conversion_pct: float,
-             avg_loan_ticket_inr: float, flex_edi_npa_reduction_bps: float,
-             fraud_graph_prevention_pct: float) -> dict[str, Any]:
-    eligible = active_soundbox_merchants * eligible_pct / 100
-    borrowers = eligible * offer_conversion_pct / 100
-    disbursed = borrowers * avg_loan_ticket_inr * LOAN_CYCLES_PER_YEAR
+def _per_loan(p: dict, pds: dict[str, float]) -> dict[str, float]:
+    t = p["avg_loan_ticket_inr"]
+    yrs = p["tenure_days"] / 365
+    pd_annual = sum(p["band_mix"][b] * min(0.99, pds[b] * p["pd_multiplier"]) for b in p["band_mix"])
+    pd_loan = 1 - (1 - pd_annual) ** yrs
+    loss_rate = pd_loan * p["lgd_pct"] / 100 * (1 - p["flex_loss_reduction_pct"] / 100)
+    bridge = p["bridge_share_pct"] / 100
+    fee_borrower = t * p["lender_fee_pct"] / 100 * (1 - bridge)            # bridges: fee waived by the lender
+    interest = t * p["apr_pct"] / 100 * yrs
+    collected = (t + interest) * (1 - loss_rate)
+    rev_fee = fee_borrower * p["fee_share_pct"] / 100
+    rev_int = interest * (1 - loss_rate) * p["interest_share_pct"] / 100
+    rev_coll = collected * p["collection_fee_pct"] / 100
+    forgone_bridge = t * p["lender_fee_pct"] / 100 * bridge * p["fee_share_pct"] / 100
+    dlg = min(p["dlg_pct"] / 100, loss_rate) * t                            # Paytm pays losses up to the DLG cap
+    cts = p["cost_to_serve_inr"]
+    net = rev_fee + rev_int + rev_coll - dlg - cts
+    all_in_apr = (interest + t * p["lender_fee_pct"] / 100) / t / yrs * 100 if yrs else 0.0
+    return {"pd_annual": pd_annual, "pd_loan": pd_loan, "loss_rate": loss_rate, "rev_fee": rev_fee, "rev_int": rev_int,
+            "rev_coll": rev_coll, "forgone_bridge_fee": forgone_bridge, "dlg_payout": dlg, "cost_to_serve": cts,
+            "net": net, "interest": interest, "borrower_fee": fee_borrower, "all_in_apr": all_in_apr}
 
-    npa_pulse = max(0.005, BASE_NPA - flex_edi_npa_reduction_bps / 10000)
-    repaid = disbursed * (1 - npa_pulse)
 
-    origination = disbursed * ORIGINATION_FEE
-    servicing = repaid * SERVICING_FEE
-    npa_saved = disbursed * (BASE_NPA - npa_pulse)
-    fraud_prevented = disbursed * FRAUD_ATTEMPT_RATE * fraud_graph_prevention_pct / 100
-    # Each prevented loss lets Paytm negotiate a higher LSP take-rate; count 10% of partner savings as upside
-    take_rate_upside = 0.10 * (npa_saved + fraud_prevented)
+def _annual(p: dict, pl: dict) -> dict[str, float]:
+    eligible = p["active_soundbox_merchants"] * p["eligible_pct"] / 100
+    borrowers = eligible * p["offer_conversion_pct"] / 100
+    cycles = 1 + (365 / p["tenure_days"] - 1) * p["repeat_pct"] / 100      # first loan + repeat cycles in the year
+    loans = borrowers * cycles
+    disbursed = loans * p["avg_loan_ticket_inr"]
+    scoring = eligible * SCORING_COST_PER_ELIGIBLE
+    net = loans * pl["net"] - scoring
+    avg_outstanding = disbursed * p["tenure_days"] / 365 * 0.6                # Flex amortises: ~60% average balance
+    dlg_capital = avg_outstanding * p["dlg_pct"] / 100
+    return {"eligible": eligible, "borrowers": borrowers, "cycles": cycles, "loans": loans, "disbursed": disbursed,
+            "scoring_cost": scoring, "net": net, "dlg_capital": dlg_capital}
 
-    lifetime_gain_months = BASE_LIFETIME_MONTHS * (RETENTION_MULT - 1)
-    retention_ltv = borrowers * SOUNDBOX_RENT * lifetime_gain_months
-    retention_annual = borrowers * SOUNDBOX_RENT * 12 * (1 - 1 / RETENTION_MULT)
-    scoring_cost = eligible * UNDERWRITING_COST_PER_MERCHANT
-    cac = 0.0
 
-    net_revenue = origination + servicing + retention_annual + take_rate_upside - scoring_cost - cac
+def _break_even_loss_rate(p: dict, pds: dict[str, float]) -> float | None:
+    """Loss rate (per loan, after LGD and Flex) at which Paytm's net per loan is 0, scaling the PDs."""
+    def net_at(mult: float) -> tuple[float, float]:
+        pl = _per_loan({**p, "pd_multiplier": mult}, pds)
+        return pl["net"], pl["loss_rate"]
+    lo, hi = 0.0, 200.0
+    if net_at(hi)[0] > 0:
+        return None  # never: DLG caps Paytm's loss below its revenue
+    if net_at(lo)[0] <= 0:
+        return 0.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        (lo, hi) = (mid, hi) if net_at(mid)[0] > 0 else (lo, mid)
+    return net_at(lo)[1]
 
-    trad_borrowers = eligible * TRAD_CONVERSION
-    trad_disbursed = trad_borrowers * avg_loan_ticket_inr * LOAN_CYCLES_PER_YEAR
-    trad_rev = trad_disbursed * ORIGINATION_FEE + trad_disbursed * (1 - BASE_NPA) * SERVICING_FEE
-    trad_cac = trad_borrowers * 1800  # paid digital acquisition per borrower
 
-    def cr(x: float) -> float:
-        return round(x / CR, 2)
+def model(p: dict, pd_at) -> dict[str, Any]:
+    pds = band_pds(pd_at)
+    pl = _per_loan(p, pds)
+    an = _annual(p, pl)
+    return {"pl": pl, "an": an, "pds": pds}
 
+
+def _apply_scenario(p: dict, name: str) -> dict:
+    q = dict(p)
+    for k, m in SCENARIOS[name].items():
+        q[k] = q[k] * m
+    return q
+
+
+def simulate(p: dict, pd_at, scenario: str = "base") -> dict[str, Any]:
+    p = {**p, "band_mix": p.get("band_mix") or DEFAULT_BAND_MIX}
+    q = _apply_scenario(p, scenario)
+    m = model(q, pd_at)
+    pl, an, pds = m["pl"], m["an"], m["pds"]
+    cr = lambda x: round(x / CR, 2)  # noqa: E731
+    loans = an["loans"]
+    be = _break_even_loss_rate(q, pds)
+    scen = {}
+    for name in SCENARIOS:
+        r = model(_apply_scenario(p, name), pd_at)
+        scen[name] = {"annual_net_cr": cr(r["an"]["net"]), "net_per_loan_inr": round(r["pl"]["net"], 2),
+                      "loss_rate_pct": round(r["pl"]["loss_rate"] * 100, 2)}
+    base_net = an["net"]
+    tornado = []
+    for lever in TORNADO_LEVERS:
+        lo = model({**q, lever: q[lever] * 0.8}, pd_at)["an"]["net"]
+        hi = model({**q, lever: q[lever] * 1.2}, pd_at)["an"]["net"]
+        tornado.append({"lever": lever, "low_cr": cr(lo - base_net), "high_cr": cr(hi - base_net),
+                        "swing_cr": cr(abs(hi - lo))})
+    tornado.sort(key=lambda r: -r["swing_cr"])
+    cts_scale = q["cost_to_serve_inr"] / sum(CTS_SPLIT.values())
+    illustrative_fraud = an["disbursed"] * 0.025 * q.get("fraud_graph_prevention_pct", 85) / 100
     return {
-        "kpis": {
-            "annual_net_revenue_cr": cr(net_revenue),
-            "origination_fee_cr": cr(origination),
-            "servicing_fee_cr": cr(servicing),
-            "npa_loss_prevented_cr": cr(npa_saved),
-            "fraud_loss_prevented_cr": cr(fraud_prevented),
-            "partner_value_cr": cr(npa_saved + fraud_prevented),
-            "take_rate_upside_cr": cr(take_rate_upside),
-            "retention_ltv_uplift_cr": cr(retention_ltv),
-            "retention_annual_cr": cr(retention_annual),
-            "scoring_cost_cr": cr(scoring_cost),
-            "cac_inr": cac,
-            "disbursed_cr": cr(disbursed),
-            "borrowers": int(borrowers),
-            "eligible_merchants": int(eligible),
-            "npa_pulse_pct": round(npa_pulse * 100, 2),
-            "revenue_per_borrower_inr": round(net_revenue / borrowers, 0) if borrowers else 0,
+        "scenario": scenario,
+        "per_loan": {
+            "ticket_inr": round(q["avg_loan_ticket_inr"]), "tenure_days": round(q["tenure_days"]),
+            "borrower_interest_inr": round(pl["interest"], 2), "borrower_processing_fee_inr": round(pl["borrower_fee"], 2),
+            "all_in_apr_pct": round(pl["all_in_apr"], 2), "within_apr_cap": pl["all_in_apr"] <= APR_CAP_PCT,
+            "paytm_fee_share_inr": round(pl["rev_fee"], 2), "paytm_interest_share_inr": round(pl["rev_int"], 2),
+            "paytm_collection_fee_inr": round(pl["rev_coll"], 2), "bridge_fee_forgone_inr": round(pl["forgone_bridge_fee"], 2),
+            "dlg_payout_inr": round(pl["dlg_payout"], 2), "cost_to_serve_inr": round(pl["cost_to_serve"], 2),
+            "cost_to_serve_breakdown": {k: round(v * cts_scale, 2) for k, v in CTS_SPLIT.items()},
+            "net_inr": round(pl["net"], 2),
+            "net_margin_bps_of_ticket": round(pl["net"] / q["avg_loan_ticket_inr"] * 10000, 1),
+            "pd_annual_pct": round(pl["pd_annual"] * 100, 2), "pd_per_loan_pct": round(pl["pd_loan"] * 100, 3),
+            "expected_loss_rate_pct": round(pl["loss_rate"] * 100, 3),
         },
-        "comparison": [
-            {"metric": "Offer Conversion %", "traditional": round(TRAD_CONVERSION * 100, 2), "pulsecredit": offer_conversion_pct},
-            {"metric": "NPA Rate %", "traditional": round(BASE_NPA * 100, 2), "pulsecredit": round(npa_pulse * 100, 2)},
-            {"metric": "Paytm Rev / Merchant (₹ '00)",
-             "traditional": round((trad_rev - trad_cac) / eligible / 100, 2) if eligible else 0,
-             "pulsecredit": round(net_revenue / eligible / 100, 2) if eligible else 0},
-        ],
+        "annual": {
+            "eligible_merchants": int(an["eligible"]), "borrowers": int(an["borrowers"]), "loans": int(loans),
+            "cycles_per_borrower": round(an["cycles"], 2), "disbursed_cr": cr(an["disbursed"]),
+            "revenue_cr": cr(loans * (pl["rev_fee"] + pl["rev_int"] + pl["rev_coll"])),
+            "dlg_payout_cr": cr(loans * pl["dlg_payout"]), "cost_to_serve_cr": cr(loans * pl["cost_to_serve"]),
+            "scoring_cost_cr": cr(an["scoring_cost"]), "net_cr": cr(an["net"]),
+            "dlg_capital_cr": cr(an["dlg_capital"]),
+            "return_on_dlg_capital_pct": round(an["net"] / an["dlg_capital"] * 100, 1) if an["dlg_capital"] else None,
+        },
         "waterfall": [
-            {"name": "Origination 2.0%", "value": cr(origination)},
-            {"name": "Servicing 0.75%", "value": cr(servicing)},
-            {"name": "Retention (rent)", "value": cr(retention_annual)},
-            {"name": "Take-rate upside", "value": cr(take_rate_upside)},
-            {"name": "Scoring cost", "value": -cr(scoring_cost)},
+            {"name": "Fee share", "value": cr(loans * pl["rev_fee"])},
+            {"name": "Interest share", "value": cr(loans * pl["rev_int"])},
+            {"name": "Collection fee", "value": cr(loans * pl["rev_coll"])},
+            {"name": "DLG payout", "value": -cr(loans * pl["dlg_payout"])},
+            {"name": "Cost to serve", "value": -cr(loans * pl["cost_to_serve"])},
+            {"name": "Scoring", "value": -cr(an["scoring_cost"])},
         ],
-        "assumptions": {
-            "origination_fee_pct": round(ORIGINATION_FEE * 100, 2), "servicing_fee_pct": round(SERVICING_FEE * 100, 2),
-            "loan_cycles_per_year": LOAN_CYCLES_PER_YEAR, "baseline_npa_pct": round(BASE_NPA * 100, 2),
-            "fraud_attempt_rate_pct": round(FRAUD_ATTEMPT_RATE * 100, 2), "soundbox_rent_inr_month": SOUNDBOX_RENT,
-            "baseline_lifetime_months": BASE_LIFETIME_MONTHS, "retention_multiplier": RETENTION_MULT,
-            "traditional_conversion_pct": round(TRAD_CONVERSION * 100, 2), "take_rate_share_of_partner_savings_pct": 10,
-            "balance_sheet_risk": "None. Paytm is an LSP; the NBFC partners book the loans.",
+        "break_even": {
+            "loss_rate_pct": round(be * 100, 3) if be is not None else None,
+            "current_loss_rate_pct": round(pl["loss_rate"] * 100, 3),
+            "headroom_x": round(be / pl["loss_rate"], 2) if be and pl["loss_rate"] else None,
+            "note": ("Loss rate per loan at which Paytm's net per loan reaches zero." if be is not None else
+                     f"Never: Paytm's loss is capped by the DLG at {q['dlg_pct']}% of the ticket, below its revenue per loan."),
         },
+        "scenarios": scen,
+        "tornado": tornado,
+        "losses": {"band_mix": q["band_mix"], "band_pd_annual_pct": {b: round(v * 100, 2) for b, v in pds.items()},
+                   "lgd_pct": q["lgd_pct"], "flex_loss_reduction_pct": q["flex_loss_reduction_pct"],
+                   "flex_source": ("Estimated from the F3 back-test: Fixed EDI 7 bounces vs Flex 0 for Priya and 1 vs 0 for "
+                                   "Ramesh in the last 30 days. Bounces are not defaults, so only a haircut share is "
+                                   "credited; to be validated on live cohorts.")},
+        "who_pays": [
+            "Borrower → lender: interest (APR) + processing fee (Bridge: fee waived), all-in APR ≤ 36% per the KFS.",
+            "Lender → Paytm: distribution fee = fee share + interest share, plus a collection fee on Soundbox-split collections.",
+            f"Paytm → lender: DLG payout on losses up to {q['dlg_pct']}% (RBI cap {DLG_CAP_PCT}%).",
+            "Paytm bears cost-to-serve and scoring; the loans are off Paytm's balance sheet except the DLG.",
+        ],
+        "illustrative": {
+            "label": "ILLUSTRATIVE, not in net revenue, hypotheses to be validated",
+            "partner_fraud_loss_avoided_cr": cr(illustrative_fraud),
+            "fraud_assumption": "2.5% of disbursal attempted by GMV-inflation rings × graph catch rate (hypothesis)",
+            "soundbox_retention_note": "Credit users may churn less from Soundbox rental; not quantified until a cohort study exists.",
+        },
+        "assumptions": {**{k: v for k, v in q.items() if k != "band_mix"},
+                        "band_mix_source": "hypothesis (to be validated)", "pd_source": "live scorecard pd_at() at band mid-scores, annual, scaled to tenure",
+                        "balance_sheet": f"Off balance sheet except DLG up to {q['dlg_pct']}% of the book"},
     }

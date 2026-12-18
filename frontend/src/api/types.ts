@@ -475,36 +475,49 @@ export interface CheckoutAcceptResult {
 }
 
 export interface EconomicsInput {
+  scenario: 'bear' | 'base' | 'bull'
   active_soundbox_merchants: number
   eligible_pct: number
   offer_conversion_pct: number
   avg_loan_ticket_inr: number
-  flex_edi_npa_reduction_bps: number
+  tenure_days: number
+  repeat_pct: number
+  apr_pct: number
+  lender_fee_pct: number
+  fee_share_pct: number
+  interest_share_pct: number
+  collection_fee_pct: number
+  bridge_share_pct: number
+  dlg_pct: number
+  lgd_pct: number
+  pd_multiplier: number
+  flex_loss_reduction_pct: number
+  cost_to_serve_inr: number
   fraud_graph_prevention_pct: number
 }
 
 export interface Economics {
-  kpis: {
-    annual_net_revenue_cr: number
-    origination_fee_cr: number
-    servicing_fee_cr: number
-    npa_loss_prevented_cr: number
-    fraud_loss_prevented_cr: number
-    partner_value_cr: number
-    take_rate_upside_cr: number
-    retention_ltv_uplift_cr: number
-    retention_annual_cr: number
-    scoring_cost_cr: number
-    cac_inr: number
-    disbursed_cr: number
-    borrowers: number
-    eligible_merchants: number
-    npa_pulse_pct: number
-    revenue_per_borrower_inr: number
+  scenario: string
+  per_loan: {
+    ticket_inr: number; tenure_days: number; borrower_interest_inr: number; borrower_processing_fee_inr: number
+    all_in_apr_pct: number; within_apr_cap: boolean; paytm_fee_share_inr: number; paytm_interest_share_inr: number
+    paytm_collection_fee_inr: number; bridge_fee_forgone_inr: number; dlg_payout_inr: number; cost_to_serve_inr: number
+    cost_to_serve_breakdown: Record<string, number>; net_inr: number; net_margin_bps_of_ticket: number
+    pd_annual_pct: number; pd_per_loan_pct: number; expected_loss_rate_pct: number
   }
-  comparison: { metric: string; traditional: number; pulsecredit: number }[]
+  annual: {
+    eligible_merchants: number; borrowers: number; loans: number; cycles_per_borrower: number; disbursed_cr: number
+    revenue_cr: number; dlg_payout_cr: number; cost_to_serve_cr: number; scoring_cost_cr: number; net_cr: number
+    dlg_capital_cr: number; return_on_dlg_capital_pct: number | null
+  }
   waterfall: { name: string; value: number }[]
-  assumptions: Record<string, string | number>
+  break_even: { loss_rate_pct: number | null; current_loss_rate_pct: number; headroom_x: number | null; note: string }
+  scenarios: Record<'bear' | 'base' | 'bull', { annual_net_cr: number; net_per_loan_inr: number; loss_rate_pct: number }>
+  tornado: { lever: string; low_cr: number; high_cr: number; swing_cr: number }[]
+  losses: { band_mix: Record<string, number>; band_pd_annual_pct: Record<string, number>; lgd_pct: number; flex_loss_reduction_pct: number; flex_source: string }
+  who_pays: string[]
+  illustrative: { label: string; partner_fraud_loss_avoided_cr: number; fraud_assumption: string; soundbox_retention_note: string }
+  assumptions: Record<string, unknown>
 }
 
 export interface AuditRow {

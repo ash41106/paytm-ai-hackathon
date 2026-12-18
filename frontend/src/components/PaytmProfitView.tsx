@@ -1,135 +1,169 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bar, BarChart, CartesianGrid, Cell, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { BadgeIndianRupee, Info, SlidersHorizontal } from 'lucide-react'
-import { api } from '../api/client'
+import { api, ApiError, inr } from '../api/client'
 import type { Economics, EconomicsInput } from '../api/types'
-import { Card, Spinner } from './ui'
+import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
 
 const DEFAULTS: EconomicsInput = {
-  active_soundbox_merchants: 3_000_000,
-  eligible_pct: 35,
-  offer_conversion_pct: 12,
-  avg_loan_ticket_inr: 75000,
-  flex_edi_npa_reduction_bps: 180,
-  fraud_graph_prevention_pct: 85,
+  scenario: 'base', active_soundbox_merchants: 3_000_000, eligible_pct: 35, offer_conversion_pct: 12,
+  avg_loan_ticket_inr: 62_500, tenure_days: 93, repeat_pct: 50, apr_pct: 23.31, lender_fee_pct: 2.21,
+  fee_share_pct: 60, interest_share_pct: 8, collection_fee_pct: 0.5, bridge_share_pct: 10, dlg_pct: 3, lgd_pct: 65,
+  pd_multiplier: 1, flex_loss_reduction_pct: 20, cost_to_serve_inr: 500, fraud_graph_prevention_pct: 85,
 }
-
-const SLIDERS: { key: keyof EconomicsInput; label: string; min: number; max: number; step: number; fmt: (v: number) => string }[] = [
+type K = Exclude<keyof EconomicsInput, 'scenario'>
+const SLIDERS: { key: K; label: string; min: number; max: number; step: number; fmt: (v: number) => string; hyp?: boolean }[] = [
   { key: 'active_soundbox_merchants', label: 'Active Soundbox base', min: 1_000_000, max: 10_000_000, step: 250_000, fmt: (v) => `${(v / 1e6).toFixed(2)}M` },
-  { key: 'eligible_pct', label: 'Eligible for credit', min: 10, max: 70, step: 1, fmt: (v) => `${v}%` },
-  { key: 'offer_conversion_pct', label: 'Offer conversion', min: 2, max: 30, step: 0.5, fmt: (v) => `${v}%` },
-  { key: 'avg_loan_ticket_inr', label: 'Avg loan ticket', min: 15000, max: 300000, step: 5000, fmt: (v) => `₹${(v / 1000).toFixed(0)}K` },
-  { key: 'flex_edi_npa_reduction_bps', label: 'Flex-EDI NPA reduction', min: 0, max: 400, step: 10, fmt: (v) => `${v} bps` },
-  { key: 'fraud_graph_prevention_pct', label: 'Fraud-graph catch rate', min: 0, max: 100, step: 1, fmt: (v) => `${v}%` },
+  { key: 'eligible_pct', label: 'Eligible for credit (hypothesis)', min: 10, max: 70, step: 1, fmt: (v) => `${v}%`, hyp: true },
+  { key: 'offer_conversion_pct', label: 'Offer conversion (hypothesis)', min: 2, max: 30, step: 0.5, fmt: (v) => `${v}%`, hyp: true },
+  { key: 'avg_loan_ticket_inr', label: 'Avg ticket (demo book)', min: 10000, max: 300000, step: 2500, fmt: (v) => `₹${(v / 1000).toFixed(1)}K` },
+  { key: 'tenure_days', label: 'Tenure (F3 expected days)', min: 14, max: 180, step: 1, fmt: (v) => `${v} d` },
+  { key: 'repeat_pct', label: 'Repeat borrowing (hypothesis)', min: 0, max: 100, step: 5, fmt: (v) => `${v}%`, hyp: true },
+  { key: 'apr_pct', label: 'Lender APR (priced lenders)', min: 10, max: 36, step: 0.25, fmt: (v) => `${v}%` },
+  { key: 'lender_fee_pct', label: 'Lender processing fee', min: 0, max: 5, step: 0.05, fmt: (v) => `${v}%` },
+  { key: 'fee_share_pct', label: 'Paytm share of fee', min: 0, max: 100, step: 5, fmt: (v) => `${v}%` },
+  { key: 'interest_share_pct', label: 'Paytm share of interest', min: 0, max: 30, step: 1, fmt: (v) => `${v}%` },
+  { key: 'collection_fee_pct', label: 'Collection fee (of collected)', min: 0, max: 2, step: 0.05, fmt: (v) => `${v}%` },
+  { key: 'bridge_share_pct', label: 'Bridge share (₹0 fee)', min: 0, max: 50, step: 5, fmt: (v) => `${v}%` },
+  { key: 'dlg_pct', label: 'DLG (RBI cap 5%)', min: 0, max: 5, step: 0.5, fmt: (v) => `${v}%` },
+  { key: 'pd_multiplier', label: 'PD stress × scorecard', min: 0.5, max: 4, step: 0.1, fmt: (v) => `×${v}` },
+  { key: 'lgd_pct', label: 'LGD', min: 20, max: 100, step: 5, fmt: (v) => `${v}%` },
+  { key: 'flex_loss_reduction_pct', label: 'Flex loss reduction (F3 estimate)', min: 0, max: 60, step: 5, fmt: (v) => `${v}%`, hyp: true },
+  { key: 'cost_to_serve_inr', label: 'Cost to serve / loan', min: 100, max: 2000, step: 50, fmt: (v) => `₹${v}` },
 ]
-
-const cr = (v: number) => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 1 })} Cr`
+const cr = (v: number) => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`
 
 export default function PaytmProfitView() {
   const [input, setInput] = useState<EconomicsInput>(DEFAULTS)
   const [data, setData] = useState<Economics | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [src, setSrc] = useState<string | null>(null)
   const timer = useRef<number | undefined>(undefined)
 
   useEffect(() => {
+    api.economicsDefaults().then((d) => {
+      const { source, ...rest } = d
+      setSrc(source)
+      setInput((i) => ({ ...i, ...rest }))
+    }).catch(() => undefined)
+  }, [])
+  useEffect(() => {
     window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => { api.economics(input).then(setData).catch(() => undefined) }, 150)
+    timer.current = window.setTimeout(() => {
+      api.economics(input).then((r) => { setData(r); setErr(null) }).catch((e) => setErr(e instanceof ApiError ? e.message : String(e)))
+    }, 150)
     return () => window.clearTimeout(timer.current)
   }, [input])
 
-  const k = data?.kpis
-
+  const pl = data?.per_loan
+  const an = data?.annual
   return (
     <div className="space-y-5">
       <div>
-        <div className="text-xs font-semibold uppercase tracking-wider text-cyan">Paytm direct P&L · LSP model</div>
-        <h1 className="text-2xl font-bold text-navy">How PulseCredit makes money for Paytm, with zero balance-sheet risk</h1>
+        <div className="text-xs font-semibold uppercase tracking-wider text-cyan">Paytm P&L · LSP and distributor</div>
+        <h1 className="text-2xl font-bold text-navy">Unit economics: what Paytm earns per loan, after losses, DLG and cost to serve</h1>
+        <div className="text-sm text-slate-500">Off balance sheet except the DLG of up to {input.dlg_pct}% of the book. {src && `Ticket, tenure, APR and fee: ${src}.`}</div>
       </div>
-
+      {err && <ErrorBox error={err} />}
       <div className="grid gap-5 lg:grid-cols-[340px_1fr]">
-        <Card title="Business levers" icon={<SlidersHorizontal className="h-4 w-4 text-cyan" />}>
-          <div className="space-y-4">
+        <Card title="Levers" icon={<SlidersHorizontal className="h-4 w-4 text-cyan" />}
+          right={<div className="flex gap-1">{(['bear', 'base', 'bull'] as const).map((s) => (
+            <button key={s} data-testid={`scenario-${s}`} onClick={() => setInput({ ...input, scenario: s })}
+              className={`rounded px-2 py-0.5 text-xs font-semibold ${input.scenario === s ? 'bg-navy text-white' : 'bg-canvas text-slate-600'}`}>{s}</button>))}</div>}>
+          <div className="space-y-3">
             {SLIDERS.map((s) => (
               <label key={s.key} className="block">
                 <div className="flex justify-between text-xs">
-                  <span className="font-medium text-slate-600">{s.label}</span>
+                  <span className={`font-medium ${s.hyp ? 'italic text-amber-700' : 'text-slate-600'}`}>{s.label}</span>
                   <span className="num font-bold text-navy">{s.fmt(input[s.key])}</span>
                 </div>
                 <input type="range" min={s.min} max={s.max} step={s.step} value={input[s.key]}
                   onChange={(e) => setInput({ ...input, [s.key]: Number(e.target.value) })}
-                  className="mt-1 w-full cursor-pointer accent-[#00BAF2]" />
+                  className="mt-1 w-full cursor-pointer accent-[#00BAF2]" aria-label={s.label} />
               </label>
             ))}
-            <button onClick={() => setInput(DEFAULTS)} className="text-xs font-semibold text-cyan hover:underline">Reset to base case</button>
+            <div className="text-[11px] text-amber-700">Italic = hypothesis, to be validated on live cohorts.</div>
           </div>
         </Card>
-
-        {!k || !data ? <Spinner /> : (
+        {!data ? <Spinner /> : (
           <div className="space-y-5">
-            <div className="card relative overflow-hidden bg-gradient-to-r from-navy to-[#0b4bb3] p-6 text-white">
-              <div className="flex items-center gap-2 text-sm text-cyan"><BadgeIndianRupee className="h-5 w-5" /> Annualised Paytm net revenue</div>
-              <div className="num mt-1 text-5xl font-extrabold">{cr(k.annual_net_revenue_cr)}</div>
-              <div className="mt-2 text-sm text-white/75">
-                {k.borrowers.toLocaleString('en-IN')} borrowers · {cr(k.disbursed_cr)} disbursed by NBFC partners · CAC <b className="text-emerald-300">₹{k.cac_inr}</b> · ₹{k.revenue_per_borrower_inr.toLocaleString('en-IN')} per borrower
-              </div>
+            <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+              <Kpi label={`Annual net (${input.scenario})`} value={cr(an!.net_cr)} sub={`${an!.loans.toLocaleString('en-IN')} loans · ${cr(an!.disbursed_cr)} disbursed`} tone={an!.net_cr > 0 ? 'ok' : 'warn'} />
+              <Kpi label="Net per loan" value={inr(pl!.net_inr)} sub={`${pl!.net_margin_bps_of_ticket} bps of ticket`} tone={pl!.net_inr > 0 ? 'ok' : 'warn'} />
+              <Kpi label="Expected loss / loan" value={`${pl!.expected_loss_rate_pct}%`} sub={`break-even ${data.break_even.loss_rate_pct ?? '∞'}%${data.break_even.headroom_x ? ` · ${data.break_even.headroom_x}× headroom` : ''}`} />
+              <Kpi label="Return on DLG capital" value={an!.return_on_dlg_capital_pct === null ? 'n/a' : `${an!.return_on_dlg_capital_pct}%`} sub={`DLG capital ${cr(an!.dlg_capital_cr)}`} />
             </div>
-
-            <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
-              <Big label="Origination fee (2.0%)" value={cr(k.origination_fee_cr)} sub="Upfront LSP sourcing fee" />
-              <Big label="Servicing trail (0.75%)" value={cr(k.servicing_fee_cr)} sub="Soundbox settlement waterfall" />
-              <Big label="Fraud loss prevented" value={cr(k.fraud_loss_prevented_cr)} sub={`+ ${cr(k.npa_loss_prevented_cr)} NPA avoided`} tone="ok" />
-              <Big label="Retention LTV uplift" value={cr(k.retention_ltv_uplift_cr)} sub="Borrowers stay 2.4× longer · ₹125/mo" tone="ok" />
-            </div>
-
+            <Card title="Per-loan P&L (who pays what)" icon={<BadgeIndianRupee className="h-4 w-4 text-cyan" />}
+              right={<Badge tone={pl!.within_apr_cap ? 'ok' : 'bad'}>borrower all-in APR {pl!.all_in_apr_pct}% {pl!.within_apr_cap ? '≤ 36%' : '> 36%'}</Badge>}>
+              <table data-testid="per-loan" className="w-full text-sm">
+                <tbody>
+                  {([
+                    ['Ticket / tenure', `${inr(pl!.ticket_inr)} · ${pl!.tenure_days} days`],
+                    ['Borrower pays lender: interest + fee', `${inr(pl!.borrower_interest_inr, 2)} + ${inr(pl!.borrower_processing_fee_inr, 2)}`],
+                    ['+ Paytm fee share (lender-paid)', inr(pl!.paytm_fee_share_inr, 2)],
+                    ['+ Paytm interest share (lender-paid)', inr(pl!.paytm_interest_share_inr, 2)],
+                    ['+ Collection fee', inr(pl!.paytm_collection_fee_inr, 2)],
+                    ['− DLG payout (expected)', inr(pl!.dlg_payout_inr, 2)],
+                    ['− Cost to serve', inr(pl!.cost_to_serve_inr, 2)],
+                    ['(Bridge fee forgone, already excluded)', inr(pl!.bridge_fee_forgone_inr, 2)],
+                    ['= Paytm net per loan', inr(pl!.net_inr, 2)],
+                  ] as [string, string][]).map(([k, v]) => (
+                    <tr key={k} className={`border-b border-slate-100 ${k.startsWith('=') ? 'font-bold text-navy' : ''}`}><td className="py-1">{k}</td><td className="num text-right">{v}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="mt-2 text-[11px] text-slate-500">Cost to serve: {Object.entries(pl!.cost_to_serve_breakdown).map(([k, v]) => `${k} ₹${v}`).join(' · ')}</div>
+              <ul className="mt-2 list-disc pl-4 text-[11px] text-slate-500">{data.who_pays.map((w) => <li key={w}>{w}</li>)}</ul>
+            </Card>
             <div className="grid gap-5 xl:grid-cols-2">
-              <Card title="Traditional fixed-EDI lending vs PulseCredit AI">
-                <ResponsiveContainer width="100%" height={280}>
-                  <BarChart data={data.comparison} margin={{ left: 0, right: 8 }}>
+              <Card title="Scenarios (annual net)" icon={<Info className="h-4 w-4 text-cyan" />}>
+                <ResponsiveContainer width="100%" height={200}>
+                  <BarChart data={(['bear', 'base', 'bull'] as const).map((s) => ({ name: s, value: data.scenarios[s].annual_net_cr }))}>
                     <CartesianGrid stroke="#EEF2F7" vertical={false} />
-                    <XAxis dataKey="metric" tick={{ fontSize: 11 }} interval={0} />
-                    <YAxis tick={{ fontSize: 11 }} width={40} />
-                    <Tooltip />
-                    <Legend wrapperStyle={{ fontSize: 12 }} />
-                    <Bar dataKey="traditional" name="Traditional fixed-EDI" fill="#94A3B8" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="pulsecredit" name="PulseCredit AI" fill="#00BAF2" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </Card>
-              <Card title="Annual revenue build-up (₹ Cr)">
-                <ResponsiveContainer width="100%" height={280}>
-                  <BarChart data={data.waterfall} layout="vertical" margin={{ left: 10, right: 30 }}>
-                    <CartesianGrid stroke="#EEF2F7" horizontal={false} />
-                    <XAxis type="number" tick={{ fontSize: 11 }} />
-                    <YAxis type="category" dataKey="name" width={120} tick={{ fontSize: 11 }} />
+                    <XAxis dataKey="name" tick={{ fontSize: 11 }} /><YAxis tick={{ fontSize: 10 }} width={40} />
                     <Tooltip formatter={(v) => cr(Number(v))} />
-                    <Bar dataKey="value" radius={[3, 3, 3, 3]} label={{ position: 'right', fontSize: 11, formatter: (v: unknown) => Number(v).toFixed(1) }}>
-                      {data.waterfall.map((w) => <Cell key={w.name} fill={w.value >= 0 ? '#002970' : '#EF4444'} />)}
-                    </Bar>
+                    <ReferenceLine y={0} stroke="#94A3B8" />
+                    <Bar dataKey="value">{['bear', 'base', 'bull'].map((s) => <Cell key={s} fill={s === 'bear' ? '#F59E0B' : s === 'base' ? '#002970' : '#10B981'} />)}</Bar>
                   </BarChart>
                 </ResponsiveContainer>
+                <div className="text-[11px] text-slate-500">Bear: conversion −30%, PD ×1.5, no Flex effect, cost +30%, shares −20%. Bull: the reverse, milder.</div>
+              </Card>
+              <Card title="Tornado: ±20% on each lever (Δ annual net)" icon={<Info className="h-4 w-4 text-cyan" />}>
+                <div data-testid="tornado" className="space-y-1">
+                  {data.tornado.slice(0, 10).map((t) => {
+                    const max = Math.max(...data.tornado.map((x) => Math.max(Math.abs(x.low_cr), Math.abs(x.high_cr)))) || 1
+                    return (
+                      <div key={t.lever} className="grid grid-cols-[150px_1fr] items-center gap-2 text-[11px]">
+                        <span className="truncate text-slate-600">{t.lever}</span>
+                        <div className="relative h-3 rounded bg-canvas">
+                          <div className="absolute left-1/2 top-0 h-3 w-px bg-slate-400" />
+                          {[t.low_cr, t.high_cr].map((v, i) => (
+                            <div key={i} className={`absolute top-0 h-3 ${v < 0 ? 'bg-amber-400' : 'bg-emerald-400'}`}
+                              style={{ left: v < 0 ? `${50 - (Math.abs(v) / max) * 50}%` : '50%', width: `${(Math.abs(v) / max) * 50}%` }} />
+                          ))}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
               </Card>
             </div>
-
-            <div className="card flex gap-3 p-4 text-xs text-slate-600">
-              <Info className="h-4 w-4 shrink-0 text-cyan" />
-              <div>
-                <b>Assumptions (from /api/economics/simulate):</b>{' '}
-                {Object.entries(data.assumptions).map(([key, v]) => `${key.replaceAll('_', ' ')}: ${v}`).join(' · ')}.
-                Partner value (NPA + fraud avoided) of {cr(k.partner_value_cr)} gives Paytm leverage to negotiate higher take-rates; only 10% of it ({cr(k.take_rate_upside_cr)}) is counted in revenue.
+            <Card title="Losses (from the scorecard)" icon={<Info className="h-4 w-4 text-cyan" />}>
+              <div className="text-xs text-slate-600">
+                Band PD (annual, live scorecard): {Object.entries(data.losses.band_pd_annual_pct).map(([b, v]) => `${b} ${v}%`).join(' · ')} ×
+                approved mix (hypothesis) {Object.entries(data.losses.band_mix).map(([b, v]) => `${b} ${(v * 100).toFixed(0)}%`).join(' · ')}
+                {' '}→ {pl!.pd_annual_pct}% annual, {pl!.pd_per_loan_pct}% over the tenure × LGD {data.losses.lgd_pct}% × (1 − Flex {data.losses.flex_loss_reduction_pct}%) = <b>{pl!.expected_loss_rate_pct}%</b>.
               </div>
-            </div>
+              <div className="mt-1 text-[11px] text-slate-500">{data.losses.flex_source}</div>
+            </Card>
+            <Card title={data.illustrative.label} icon={<Info className="h-4 w-4 text-warn" />}>
+              <div data-testid="illustrative" className="text-xs text-slate-600">
+                Partner fraud loss avoided (not Paytm revenue): {cr(data.illustrative.partner_fraud_loss_avoided_cr)} — {data.illustrative.fraud_assumption}. {data.illustrative.soundbox_retention_note}
+              </div>
+            </Card>
           </div>
         )}
       </div>
-    </div>
-  )
-}
-
-function Big({ label, value, sub, tone = 'navy' }: { label: string; value: string; sub: string; tone?: 'navy' | 'ok' }) {
-  return (
-    <div className="card p-4">
-      <div className="text-[11px] font-semibold uppercase text-slate-500">{label}</div>
-      <div className={`num mt-1 text-2xl font-extrabold ${tone === 'ok' ? 'text-ok' : 'text-navy'}`}>{value}</div>
-      <div className="text-[11px] text-slate-400">{sub}</div>
     </div>
   )
 }

@@ -14,7 +14,7 @@
 
 **4. Why Paytm / why now.** The Soundbox base is a unique, real-time, first-party cash-flow dataset, and the settlement waterfall makes Flex-EDI collection automatic. No competitor without a Soundbox-scale merchant footprint can replicate this.
 
-**5. Business model.** Paytm is a pure LSP with zero balance-sheet risk. Revenue comes from a 2.0% origination fee, a 0.75% servicing trail, Soundbox retention (borrowers stay 2.4× longer at ₹125/mo), and better take-rates negotiated from the NBFC partners' lower NPA and fraud losses. Base case (3M Soundbox base, 35% eligible, 12% conversion, ₹75K ticket): **≈ ₹98 Cr annual net revenue, ₹0 CAC**.
+**5. Business model.** Paytm is the LSP and distributor; loans sit on NBFC books and Paytm's only credit exposure is a DLG capped at 5%. The lender pays Paytm a share of its processing fee and interest plus a collection fee, all inside the borrower's ≤ 36% all-in APR. Paytm pays the expected DLG losses (scorecard band PDs × LGD, reduced by the Flex-EDI effect) and about ₹500 per loan to serve. Base case (3M Soundbox base, 35% eligible, 12% conversion, ₹62.5K ticket from the demo book): **₹658 net per loan (105 bps), ≈ ₹20 Cr a year**, bear ₹1.7 Cr / bull ₹34 Cr, with 4× headroom to the break-even loss rate. Fraud prevented and Soundbox retention are upside, shown as illustrative.
 
 **6. Compliance by design.** RBI Digital Lending Directions 2025: a neutral multi-lender menu sorted by APR, an auto-generated KFS with all-in APR, a 3-day cooling-off period, direct bank-to-bank disbursal and grievance officers. DPDP Act 2023: purpose-bound, SHA-256-hashed, revocable consent that the API enforces, plus PII masking and tokenisation.
 

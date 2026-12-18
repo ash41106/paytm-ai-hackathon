@@ -2,7 +2,7 @@
 
 **Paytm Build for India AI Hackathon · PS 3 (Credit: Merchant Working Capital & Moment-of-Need Consumer Credit)**
 
-PulseCredit underwrites Soundbox merchants from 90 days of UPI cash flow. It catches circular-trading fraud with a money-flow graph and repays loans through a revenue-linked **Flex-EDI** instead of a bouncing fixed EDI. Offers go through a neutral, **RBI Digital Lending Directions 2025**-compliant multi-lender menu with a printable Key Fact Statement. Paytm acts strictly as the **LSP**, so it carries zero balance-sheet risk.
+PulseCredit underwrites Soundbox merchants from 90 days of UPI cash flow. It catches circular-trading fraud with a money-flow graph and repays loans through a revenue-linked **Flex-EDI** instead of a bouncing fixed EDI. Offers go through a neutral, **RBI Digital Lending Directions 2025**-compliant multi-lender menu with a printable Key Fact Statement. Paytm acts as the **LSP and distributor**: loans sit on the NBFC partners' books, and Paytm's only credit exposure is a capped default loss guarantee (DLG ≤ 5%).
 
 Nothing is mocked. The FastAPI engine computes every score, chart, graph, KFS and ₹ figure live.
 
