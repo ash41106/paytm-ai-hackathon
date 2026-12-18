@@ -231,3 +231,84 @@ def test_refer_holds_the_decision(consented, monkeypatch):
     assert len(q2) == len(q)  # idempotent queue
     assert consented.get("/api/risk/review-queue").status_code == 403
     assert scorecard_ml  # imported for the decide() path
+
+
+# ---------------- round 3: review workflow ----------------
+def _real_refer():
+    """A REAL engine REFER: Priya's own transactions plus 2-day round-trips with three on-us handles."""
+    df, me = _base("electronics_priya")
+    t0 = df["ts"].min()
+    rows = []
+    for k in range(25):
+        c = f"partner{k % 3}@paytm"
+        t = t0 + timedelta(days=3 * k)
+        rows += [(t, c, me, 14321.0 + k, "inflow"), (t + timedelta(days=2), me, c, 14321.0 + k, "outflow")]
+    return fg.analyze_transactions(_add(df, rows), me)
+
+
+def test_real_refer_queues_fg_reason_codes_and_resolves(consented, monkeypatch):
+    import database
+    real = _real_refer()
+    assert real["decision"] == "REFER", real["signals"]
+    for c in database.list_reviews(500):  # close cases left open by earlier tests
+        if c["merchant_id"] == "electronics_priya" and c["status"] == "OPEN":
+            database.resolve_review(c["id"], "CLEAR", "test cleanup of an earlier case", "test")
+    monkeypatch.setattr(main, "analyze_fraud", lambda mid: real if mid == "electronics_priya" else fg.analyze_fraud(mid))
+    assert consented.get("/api/merchant/electronics_priya/analyze").json()["decision"] == "PENDING_REVIEW"
+    q = consented.get("/api/risk/review-queue", headers=RISK).json()
+    case = next(c for c in q["cases"] if c["merchant_id"] == "electronics_priya" and c["status"] == "OPEN")
+    assert case["reason_codes"] and all(r.startswith("FG0") for r in case["reason_codes"])
+    assert case["due_at"] > case["created_at"] and case["sla_breached"] is False
+    url = f"/api/risk/review-queue/{case['id']}/resolve"
+    body = {"outcome": "CLEAR", "note": "Invoices verified: genuine distributor", "reviewer": "analyst.1"}
+    assert consented.post(url, json=body).status_code == 403                      # MERCHANT
+    assert consented.post(url, json={**body, "note": "short"}, headers=RISK).status_code == 422
+    assert consented.post("/api/risk/review-queue/999999/resolve", json=body, headers=RISK).status_code == 404
+    assert consented.post(url, json=body, headers=RISK).status_code == 200
+    assert consented.post(url, json=body, headers=RISK).status_code == 409        # resolved once
+    a = consented.get("/api/merchant/electronics_priya/analyze").json()
+    # the hold is released: the normal credit decision applies (the scorecard still prices the reciprocity feature)
+    assert a["decision"] not in ("PENDING_REVIEW", "REJECTED_FRAUD")
+    assert a["fraud"]["review_outcome"]["outcome"] == "CLEAR"
+    assert database.latest_review_outcome("electronics_priya")["outcome"] == "CLEAR"
+    logs = consented.get("/api/risk/audit-logs", headers=RISK).json()["logs"]
+    assert any(l["event_type"] == "FRAUD_REVIEW_RESOLVED" for l in logs)
+
+
+def test_decline_outcome_becomes_fraud_rejection(monkeypatch):
+    real = _real_refer()
+    o = {"outcome": "DECLINE", "model_version": real["model_version"], "reviewer": "a", "resolved_at": "2026-12-18T00:00",
+         "case_score": real["circular_fraud_score"]}
+    monkeypatch.setattr(main.db, "latest_review_outcome", lambda mid: o)
+    f = main._with_review("electronics_priya", real)
+    uw = main.underwrite_profile(main.compute_features("electronics_priya"), f)
+    assert uw["decision"] == "REJECTED_FRAUD"
+    # an outcome never overrides a fresh BLOCK, and a stale model version is ignored
+    assert main._with_review("fraud_vikram", fg.analyze_fraud("fraud_vikram"))["decision"] == "BLOCK"
+    assert main._with_review("x", {**real, "model_version": "old"})["refer_for_review"] is True
+    assert main._with_review("x", {**real, "circular_fraud_score": 99.0})["refer_for_review"] is True  # new evidence
+
+
+def test_review_sla_working_days():
+    from datetime import datetime, timezone
+    import database
+    fri = datetime(2026, 12, 18, 10, tzinfo=timezone.utc)
+    assert database.review_due(fri).date().isoformat() == "2026-12-22"  # Fri + 2 working days = Tue
+
+
+def test_second_qr_loop_merged_via_persona_handles(monkeypatch):
+    me, qr2 = PERSONAS["kirana_ramesh"]["upi"], "ramesh.qr2@ptyes"
+    df, _ = _base("kirana_ramesh")
+    t0 = df["ts"].min()
+    rows = []
+    for k in range(6):
+        t = t0 + timedelta(days=7 * k)
+        rows += [(t, qr2, "a@ptaxis", 3000.0, "outflow"), (t + timedelta(hours=1), "a@ptaxis", "b@pthdfc", 3000.0, "p2p"),
+                 (t + timedelta(hours=2), "b@pthdfc", me, 3000.0, "inflow")]
+    df2 = _add(df, rows)
+    monkeypatch.setattr(fg, "get_transactions", lambda pid: df2)
+    monkeypatch.setitem(PERSONAS["kirana_ramesh"], "handles", [qr2])
+    r = fg._cached.__wrapped__("kirana_ramesh", len(df2), "merged")
+    assert r["cycle_count"] >= 1
+    monkeypatch.setitem(PERSONAS["kirana_ramesh"], "handles", [])
+    assert fg._cached.__wrapped__("kirana_ramesh", len(df2), "unmerged")["cycle_count"] == 0

@@ -5,7 +5,7 @@ import {
 } from 'recharts'
 import { AlertOctagon, BarChart3, Database, GitFork, Link2, ShieldAlert, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
 import { api, ApiError, inr, inrShort, pct } from '../api/client'
-import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, MerchantId, Role } from '../api/types'
+import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, MerchantId, ReviewQueue, Role } from '../api/types'
 import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
 import FraudGraphCanvas from './FraudGraphCanvas'
 import { CostCompare, MaxTenureWarning } from './FlexParts'
@@ -224,6 +224,8 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
         </Card>
       </div>
 
+      {isRisk && <ReviewQueuePanel tick={auditTick} onResolved={loadAudit} />}
+
       <Card title="Immutable audit trail & DPDP consent ledger" icon={<Database className="h-4 w-4 text-cyan" />}
         right={audit && (audit.chain.valid
           ? <Badge tone="ok"><Link2 className="h-3.5 w-3.5" /> Hash chain verified · {audit.chain.rows} rows</Badge>
@@ -326,5 +328,63 @@ function FlexRiskPanel({ a, merchantId, isRisk }: { a: Analysis; merchantId: Mer
         </div>
       )}
     </div>
+  )
+}
+
+function ReviewQueuePanel({ tick, onResolved }: { tick: number; onResolved: () => void }) {
+  const [q, setQ] = useState<ReviewQueue | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [notes, setNotes] = useState<Record<number, string>>({})
+  const load = useCallback(() => {
+    api.reviewQueue().then((r) => { setQ(r); setErr(null) }).catch((e) => setErr(e instanceof ApiError ? `${e.status}: ${e.message}` : String(e)))
+  }, [])
+  useEffect(load, [load, tick])
+  const resolve = (id: number, outcome: 'CLEAR' | 'DECLINE') =>
+    api.resolveReview(id, outcome, notes[id] ?? '').then(() => { load(); onResolved() })
+      .catch((e) => setErr(e instanceof ApiError ? `${e.status}: ${e.message}` : String(e)))
+  return (
+    <Card title="Fraud review queue (REFER cases)" icon={<ShieldAlert className="h-4 w-4 text-warn" />}
+      right={q && <Badge tone={q.sla_breached_open ? 'bad' : 'slate'}>{q.open} open · SLA {q.sla_working_days} working days · {q.sla_breached_open} overdue</Badge>}>
+      {err && <ErrorBox error={err} />}
+      {q && q.cases.length === 0 && <div className="text-sm text-slate-500">No cases. REFER decisions from the fraud graph land here for a human decision.</div>}
+      {q && q.cases.length > 0 && (
+        <table data-testid="review-queue" className="w-full text-left text-xs">
+          <thead className="text-[11px] uppercase text-slate-500"><tr className="border-b border-slate-200">
+            <th className="py-1.5">Case</th><th>Merchant (masked)</th><th>Score</th><th>Reason codes</th><th>Due</th><th>Status / outcome</th>
+          </tr></thead>
+          <tbody>
+            {q.cases.slice(0, 10).map((c) => (
+              <tr key={c.id} className="border-b border-slate-100 align-top">
+                <td className="py-1.5 font-mono">#{c.id}</td>
+                <td className="font-mono">{c.subject}</td>
+                <td className="num">{c.score}</td>
+                <td className="max-w-xs">{c.reason_codes.map((r) => <div key={r}>{r}</div>)}</td>
+                <td className={c.sla_breached ? 'font-semibold text-bad' : ''}>{c.due_at.slice(0, 10)}{c.sla_breached ? ' (overdue)' : ''}<div className="text-slate-400">{c.age_hours} h old</div></td>
+                <td>
+                  {c.status === 'OPEN' ? (
+                    <div className="space-y-1">
+                      <input value={notes[c.id] ?? ''} onChange={(e) => setNotes({ ...notes, [c.id]: e.target.value })}
+                        placeholder="Reviewer note (min 10 chars)" aria-label={`Note for case ${c.id}`}
+                        className="w-48 rounded border border-slate-200 px-1.5 py-1" />
+                      <div className="flex gap-1">
+                        <button onClick={() => resolve(c.id, 'CLEAR')} disabled={(notes[c.id] ?? '').length < 10}
+                          className="rounded bg-ok px-2 py-0.5 font-semibold text-white disabled:opacity-40">Clear</button>
+                        <button onClick={() => resolve(c.id, 'DECLINE')} disabled={(notes[c.id] ?? '').length < 10}
+                          className="rounded bg-bad px-2 py-0.5 font-semibold text-white disabled:opacity-40">Decline</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div><Badge tone={c.outcome === 'CLEAR' ? 'ok' : 'bad'}>{c.outcome}</Badge>
+                      <div className="text-slate-500">{c.reviewer} · {c.resolved_at?.slice(0, 10)}</div>
+                      <div className="text-slate-500">{c.note}</div></div>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <div className="mt-2 text-[11px] text-slate-400">Outcomes are stored as labels for validating the fraud-graph weights (roadmap: precision/recall, REFER-rate drift).</div>
+    </Card>
   )
 }

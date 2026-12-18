@@ -84,6 +84,16 @@ def init_db() -> None:
             created_at TEXT NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS ux_review_open ON review_queue(merchant_id) WHERE status = 'OPEN';
+        CREATE TABLE IF NOT EXISTS review_outcomes (
+            case_id INTEGER PRIMARY KEY REFERENCES review_queue(id),
+            merchant_id TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK (outcome IN ('CLEAR','DECLINE')),
+            note TEXT NOT NULL,
+            reviewer TEXT NOT NULL,
+            case_score REAL NOT NULL,
+            model_version TEXT NOT NULL,
+            resolved_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -316,8 +326,53 @@ def enqueue_review(merchant_id: str, subject: str, model_version: str, score: fl
         return cur.rowcount == 1
 
 
-def list_reviews(limit: int = 50) -> list[dict[str, Any]]:
+REVIEW_SLA_WORKING_DAYS = 2
+
+
+def review_due(created: datetime, working_days: int = REVIEW_SLA_WORKING_DAYS) -> datetime:
+    """Deadline = created + N working days (Mon-Fri; bank holidays are a roadmap item)."""
+    d, left = created, working_days
+    while left > 0:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            left -= 1
+    return d
+
+
+def list_reviews(limit: int = 50, now: datetime | None = None) -> list[dict[str, Any]]:
+    now = now or _now()
     with _lock, _conn() as c:
-        rows = c.execute("SELECT id, merchant_id, subject, model_version, score, reason_codes, status, created_at "
-                         "FROM review_queue ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [{**dict(r), "reason_codes": json.loads(r["reason_codes"])} for r in rows]
+        rows = c.execute("SELECT q.id, q.merchant_id, q.subject, q.model_version, q.score, q.reason_codes, q.status, "
+                         "q.created_at, o.outcome, o.note, o.reviewer, o.resolved_at FROM review_queue q "
+                         "LEFT JOIN review_outcomes o ON o.case_id = q.id ORDER BY q.id DESC LIMIT ?", (limit,)).fetchall()
+    out = []
+    for r in rows:
+        created = datetime.fromisoformat(r["created_at"])
+        due = review_due(created)
+        end = datetime.fromisoformat(r["resolved_at"]) if r["resolved_at"] else now
+        out.append({**dict(r), "reason_codes": json.loads(r["reason_codes"]), "due_at": due.isoformat(),
+                    "age_hours": round((end - created).total_seconds() / 3600, 1),
+                    "sla_breached": end > due})
+    return out
+
+
+def resolve_review(case_id: int, outcome: str, note: str, reviewer: str) -> dict[str, Any]:
+    """Close an OPEN case once; the outcome is stored (it is a training label for the fraud weights)."""
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM review_queue WHERE id = ?", (case_id,)).fetchone()
+        if r is None:
+            raise KeyError(f"review case {case_id}")
+        if r["status"] != "OPEN":
+            raise ValueError(f"case {case_id} is already {r['status']}")
+        c.execute("UPDATE review_queue SET status = ? WHERE id = ?", ("CLEARED" if outcome == "CLEAR" else "BLOCKED", case_id))
+        c.execute("INSERT INTO review_outcomes (case_id, merchant_id, outcome, note, reviewer, case_score, model_version, "
+                  "resolved_at) VALUES (?,?,?,?,?,?,?,?)", (case_id, r["merchant_id"], outcome, note, reviewer,
+                                                            r["score"], r["model_version"], _now().isoformat()))
+        return {"case_id": case_id, "merchant_id": r["merchant_id"], "subject": r["subject"], "outcome": outcome}
+
+
+def latest_review_outcome(merchant_id: str) -> dict[str, Any] | None:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM review_outcomes WHERE merchant_id = ? ORDER BY case_id DESC LIMIT 1",
+                      (merchant_id,)).fetchone()
+    return dict(r) if r else None

@@ -123,8 +123,24 @@ def underwrite_profile(feats: dict, fraud: dict) -> dict:
             "decision": d["decision"], "rejection": d["rejection"]}
 
 
+def _with_review(mid: str, fraud: dict) -> dict:
+    """Apply a human review outcome to a REFER: CLEAR releases the hold, DECLINE turns it into a fraud decline.
+    It applies only while the engine still says REFER on the same model version AND the same evidence score as the
+    reviewed case (new evidence re-opens a case; a new BLOCK is never overridden)."""
+    if fraud.get("decision") != "REFER":
+        return fraud
+    o = db.latest_review_outcome(mid)
+    if not o or o["model_version"] != fraud["model_version"] or abs(o["case_score"] - fraud["circular_fraud_score"]) > 0.05:
+        return fraud
+    note = f"Manual review {o['outcome']} by {o['reviewer']} on {o['resolved_at'][:10]}"
+    if o["outcome"] == "CLEAR":
+        return {**fraud, "refer_for_review": False, "review_outcome": o, "evidence": fraud["evidence"] + [note]}
+    return {**fraud, "refer_for_review": False, "is_fraud_flagged": True, "review_outcome": o,
+            "evidence": fraud["evidence"] + [note]}
+
+
 def _underwrite(mid: str) -> dict:
-    return underwrite_profile(compute_features(mid), analyze_fraud(mid))
+    return underwrite_profile(compute_features(mid), _with_review(mid, analyze_fraud(mid)))
 
 
 @lru_cache(maxsize=8)
@@ -202,7 +218,8 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
                             score=int(fraud["circular_fraud_score"]), decision="BLOCK", reason_codes=fraud["evidence"],
                             consent_hash=consent["consent_hash"], details={"loops": fraud["cycle_count"]})
     if fraud.get("refer_for_review"):  # idempotent: one OPEN case per merchant
-        db.enqueue_review(merchant_id, subject, fraud["model_version"], fraud["circular_fraud_score"], fraud["evidence"])
+        db.enqueue_review(merchant_id, subject, fraud["model_version"], fraud["circular_fraud_score"],
+                          [f"{r['code']}: {r['text']}" for r in fraud["reason_codes"]] or fraud["evidence"])
     fraud_public = {k: v for k, v in fraud.items() if k != "graph"}
     rejection = uw["rejection"]
     return {
@@ -397,7 +414,28 @@ def risk_fraud_graph(merchant_id: MerchantId, role: str = Depends(require_role("
 
 @app.get("/api/risk/review-queue")
 def risk_review_queue(limit: int = 50, role: str = Depends(require_role("RISK_OFFICER"))):
-    return {"cases": db.list_reviews(max(1, min(limit, 200)))}
+    cases = db.list_reviews(max(1, min(limit, 200)))
+    return {"sla_working_days": db.REVIEW_SLA_WORKING_DAYS, "open": sum(c["status"] == "OPEN" for c in cases),
+            "sla_breached_open": sum(c["status"] == "OPEN" and c["sla_breached"] for c in cases), "cases": cases}
+
+
+class ReviewResolve(Strict):
+    outcome: Literal["CLEAR", "DECLINE"]
+    note: str = Field(..., min_length=10, max_length=500)
+    reviewer: str = Field("risk.officer", pattern=r"^[A-Za-z0-9._-]{3,40}$")
+
+
+@app.post("/api/risk/review-queue/{case_id}/resolve")
+def risk_review_resolve(case_id: int, body: ReviewResolve, role: str = Depends(require_role("RISK_OFFICER"))):
+    try:
+        res = db.resolve_review(case_id, body.outcome, body.note, body.reviewer)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Unknown review case {case_id}")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    db.append_audit("FRAUD_REVIEW_RESOLVED", res["subject"], model_version="review-queue-v1", decision=body.outcome,
+                    reason_codes=[body.note], details={"case_id": case_id, "reviewer": body.reviewer})
+    return res
 
 
 @app.get("/api/risk/audit-logs")

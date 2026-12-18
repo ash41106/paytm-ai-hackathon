@@ -477,3 +477,10 @@ export interface CollectionsRun {
   diversion_alerts: { type: string; as_of: string; last_7d_inr: number; baseline_7d_inr: number; drop_pct: number; active_days_of_7: number; action: string }[]
   diversion_alert_days: number; outstanding_inr: number; data_hygiene: DataHygiene; modelled: string
 }
+
+export interface ReviewCase {
+  id: number; merchant_id: string; subject: string; model_version: string; score: number; reason_codes: string[]
+  status: 'OPEN' | 'CLEARED' | 'BLOCKED'; created_at: string; due_at: string; age_hours: number; sla_breached: boolean
+  outcome: 'CLEAR' | 'DECLINE' | null; note: string | null; reviewer: string | null; resolved_at: string | null
+}
+export interface ReviewQueue { sla_working_days: number; open: number; sla_breached_open: number; cases: ReviewCase[] }

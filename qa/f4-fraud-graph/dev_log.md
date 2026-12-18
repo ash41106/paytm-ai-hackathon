@@ -24,3 +24,15 @@
 5. **Clean-up:** the dead `_is_round` and `_on_us` are replaced by one `_round_mask`. `return_flow_ratio` now uses the 30-day windowed value. REFER needs 2 signals, or a score ≥ 40 with a signal other than concentration, so a B2B merchant whose only signal is concentration stays CLEAR.
 - **Demo outcomes:** Ramesh 0.0 CLEAR (score 779, approved), Priya 0.5 CLEAR (668, approved), Vikram 82.0 BLOCK (303, REJECTED_FRAUD).
 - **Gates:** pytest 159 passed (20 F4 tests). `npm run build` OK. smoke on :8100 FAILURES: 0. Headless check of the Risk view for 3 personas: 0 console errors.
+
+## Round 3 fixes (score_round3.md, 89/100: items 1–3, plus the multi-QR merge test)
+1. **Review workflow.** `POST /api/risk/review-queue/{id}/resolve` (RISK_OFFICER only) takes `{outcome: CLEAR|DECLINE, note 10–500 chars, reviewer}`. It returns 403 for MERCHANT, 404 for an unknown case, 409 if the case is already resolved, and 422 for a short note.
+   - Outcomes are stored in the new `review_outcomes` table (a label for future weight validation) and audited as `FRAUD_REVIEW_RESOLVED`.
+   - `main._with_review` applies the outcome: CLEAR releases the hold (normal credit decision) and DECLINE gives REJECTED_FRAUD. It applies only for the same model version and evidence score as the reviewed case, so new evidence re-opens review and a BLOCK is never overridden.
+   - The queue response adds `due_at` (2 working days), `age_hours`, `sla_breached` and an open/overdue count.
+   - The Risk view has a "Fraud review queue" panel with Clear/Decline buttons and a required note.
+2. **MerchantView** has a PENDING_REVIEW card: "Under review: decision within 2 working days", the reasons, the review path and the GRO / Ombudsman contact.
+3. **Real REFER test:** Priya's real transactions plus 2-day round-trips with 3 on-us partners give an engine REFER (score 50.8). The queued case stores `FG01…` reason codes, and resolving it releases the hold.
+4. **Multi-QR test:** a loop closed through a second QR (`ramesh.qr2@ptyes`) is detected only when the QR is merged through the persona's `handles`.
+- **Demo outcomes unchanged:** Ramesh CLEAR 779, Priya CLEAR 668, Vikram BLOCK 82 / 303 REJECTED_FRAUD.
+- **Gates:** pytest 163 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. Headless check of the Risk view (queue panel present) for 3 personas: 0 console errors.

@@ -228,6 +228,21 @@ function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
 
 function RejectionCard({ a }: { a: Analysis }) {
   const r = a.rejection
+  if (a.decision === 'PENDING_REVIEW') {
+    return (
+      <div data-testid="pending-review" className="card border-warn/40 bg-amber-50/60 p-6">
+        <div className="flex items-center gap-2 text-sm font-semibold text-amber-800"><CalendarClock className="h-5 w-5" /> Under review: decision within 2 working days</div>
+        <p className="mt-2 text-sm text-slate-700">{r?.summary}</p>
+        {r && r.evidence.length > 0 && (
+          <ul className="mt-3 space-y-1.5">
+            {r.evidence.map((e) => <li key={e} className="flex gap-2 text-sm text-slate-600"><span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />{e}</li>)}
+          </ul>
+        )}
+        <div className="mt-3 text-xs text-slate-600">{r?.appeal}</div>
+        <div className="mt-1 text-xs text-slate-500">Questions or a complaint: Paytm Lending GRO · lending.gro@paytm.example · 0120-4456456 (simulated). Unresolved in 30 days: RBI Integrated Ombudsman (cms.rbi.org.in).</div>
+      </div>
+    )
+  }
   return (
     <div className="card border-bad/40 p-6">
       <div className="flex items-center gap-2 text-sm font-semibold text-bad"><Ban className="h-5 w-5" /> {r?.title ?? 'Not eligible right now'}</div>
