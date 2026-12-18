@@ -1,0 +1,107 @@
+"""RBI Digital Lending Directions 2025: a neutral multi-lender offer menu and the Key Fact Statement (KFS).
+
+Paytm acts only as the LSP (Lending Service Provider). Every loan is booked by a regulated NBFC,
+disbursed straight to the borrower's bank account and repaid straight to the lender.
+All lender terms below are simulated for the demo.
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+from typing import Any
+
+from flex_edi_engine import total_repayable
+
+LENDERS: list[dict[str, Any]] = [
+    {"id": "hero_fincorp", "name": "Hero FinCorp Ltd.", "regn": "RBI NBFC-ICC (simulated) N-14.03268",
+     "min_score": 720, "apr_adj": -2.0, "limit_factor": 1.0, "fee_pct": 1.5, "disbursal": "Within 4 hours",
+     "seasonal_tolerant": False, "highlight": "Lowest APR",
+     "gro": {"name": "Mr. R. Iyer (Simulated)", "email": "gro@herofincorp.example", "phone": "1800-102-4145"}},
+    {"id": "aditya_birla", "name": "Aditya Birla Finance Ltd.", "regn": "RBI NBFC-ICC (simulated) B-13.01271",
+     "min_score": 660, "apr_adj": 0.0, "limit_factor": 1.0, "fee_pct": 2.0, "disbursal": "Instant (< 10 min)",
+     "seasonal_tolerant": False, "highlight": "Balanced APR · Instant Disbursal",
+     "gro": {"name": "Ms. S. Kulkarni (Simulated)", "email": "gro@adityabirla.example", "phone": "1800-270-7000"}},
+    {"id": "smfg_india", "name": "SMFG India Credit Co. Ltd.", "regn": "RBI NBFC-ICC (simulated) N-07.00791",
+     "min_score": 620, "apr_adj": 1.5, "limit_factor": 1.1, "fee_pct": 2.25, "disbursal": "Same day",
+     "seasonal_tolerant": True, "highlight": "Seasonal-Merchant Friendly",
+     "gro": {"name": "Mr. A. Nair (Simulated)", "email": "gro@smfgindia.example", "phone": "1800-102-5555"}},
+]
+
+DEFAULT_TENURE = 90
+
+
+def offer_menu(score: int, limit: int, base_apr: float, volatility: float, fraud_flagged: bool) -> list[dict[str, Any]]:
+    seasonal = volatility > 0.6
+    out = []
+    for L in LENDERS:
+        min_score = L["min_score"] - (40 if (L["seasonal_tolerant"] and seasonal) else 0)
+        eligible = (not fraud_flagged) and limit > 0 and score >= min_score
+        factor = L["limit_factor"] * (1.1 if (L["seasonal_tolerant"] and seasonal) else 1.0)
+        principal = int(round(limit * factor / 5000) * 5000) if eligible else 0
+        apr = round(base_apr + L["apr_adj"], 2)
+        fee = round(principal * L["fee_pct"] / 100 * 1.18, 2)
+        interest = round(total_repayable(principal, apr, DEFAULT_TENURE) - principal, 2)
+        out.append({
+            "lender_id": L["id"], "lender_name": L["name"], "highlight": L["highlight"],
+            "eligible": eligible, "min_score": min_score, "principal": principal, "apr_pct": apr,
+            "processing_fee_pct": L["fee_pct"], "processing_fee_inr": fee, "total_interest_inr": interest,
+            "tenure_days": DEFAULT_TENURE, "disbursal_tat": L["disbursal"],
+            "ineligible_reason": None if eligible else (
+                "Circular-trading risk flag" if fraud_flagged else f"Score {score} below lender cut-off {min_score}"),
+        })
+    # neutral display: sorted by APR, with no paid ranking (RBI DLD 2025, para on LSP neutrality)
+    return sorted(out, key=lambda o: (not o["eligible"], o["apr_pct"]))
+
+
+def build_kfs(persona: dict, offer: dict, flex_pct: float, floor: float, cap: float, decision_id: str) -> dict[str, Any]:
+    L = next(l for l in LENDERS if l["id"] == offer["lender_id"])
+    principal = offer["principal"]
+    fee = offer["processing_fee_inr"]
+    interest = offer["total_interest_inr"]
+    today = date.today()
+    # APR including fees, the all-in annualised cost the RBI requires (simple-interest approximation)
+    all_in_apr = round((interest + fee) / max(principal - 0, 1) * 365 / DEFAULT_TENURE * 100, 2) if principal else 0
+    return {
+        "kfs_id": f"KFS-{offer['lender_id'].upper()[:4]}-{decision_id[-8:]}",
+        "generated_on": today.isoformat(),
+        "regulatory_basis": "RBI (Digital Lending) Directions, 2025 · KFS format per RBI circular on Key Facts Statement",
+        "lender": {"name": L["name"], "registration": L["regn"], "type": "Regulated Entity (NBFC)"},
+        "lsp": {"name": "Paytm (One97 Communications Ltd.) — Lending Service Provider",
+                "role": "Sourcing, underwriting analytics & collections servicing on behalf of the RE. Paytm does not lend."},
+        "borrower": {"name": persona["name"], "business": persona.get("business"), "upi": persona["upi_masked"]},
+        "loan": {
+            "type": "Working Capital Term Loan with Flex-EDI (revenue-linked repayment)",
+            "principal_inr": principal,
+            "nominal_interest_rate_pct": offer["apr_pct"],
+            "annual_percentage_rate_pct": all_in_apr,
+            "tenure_days": DEFAULT_TENURE,
+            "processing_fee_inr": fee,
+            "processing_fee_note": f"{offer['processing_fee_pct']}% + 18% GST, deducted upfront",
+            "total_interest_inr": interest,
+            "total_amount_payable_inr": round(principal + interest, 2),
+            "net_disbursed_inr": round(principal - fee, 2),
+        },
+        "repayment": {
+            "mode": "Flex-EDI: a % of the daily Soundbox UPI settlement (pay-as-you-earn)",
+            "flex_edi_pct": flex_pct, "daily_floor_inr": floor, "daily_cap_inr": cap,
+            "no_sales_day": "No deduction on a day with zero settlement",
+            "prepayment": "Allowed at any time; no foreclosure charge",
+        },
+        "charges": {
+            "penal_charges": "None on Flex-EDI. Fixed-EDI dishonour, if opted: ₹200 + 18% GST = ₹236 (not capitalised)",
+            "other_charges": "None. No charge exists that is not listed in this KFS (RBI DLD 2025).",
+        },
+        "cooling_off": {
+            "period_days": 3,
+            "text": "You can exit the loan within 3 days of disbursal by repaying the principal and pro-rata APR. "
+                    "No penalty and no processing-fee retention beyond the actual cost (look-up period).",
+        },
+        "disbursal": {"direct_bank_to_bank": True,
+                      "text": "Funds go directly from the lender's account to the borrower's bank account. No pass-through or pool account of the LSP."},
+        "grievance_redressal": {
+            "nodal_officer_lender": L["gro"],
+            "nodal_officer_lsp": {"name": "Paytm Lending GRO (Simulated)", "email": "lending.gro@paytm.example", "phone": "0120-4456456"},
+            "escalation": "If unresolved in 30 days: RBI Integrated Ombudsman Scheme — cms.rbi.org.in",
+        },
+        "data_privacy": "Data is used only for the consented purpose (CREDIT_UW_90D) under the DPDP Act 2023. You can revoke consent at any time in the app.",
+        "first_due_date": (today + timedelta(days=1)).isoformat(),
+    }

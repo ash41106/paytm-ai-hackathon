@@ -1,0 +1,293 @@
+export type Role = 'MERCHANT' | 'RISK_OFFICER'
+export type MerchantId = 'kirana_ramesh' | 'electronics_priya' | 'fraud_vikram'
+export type SubjectId = MerchantId | 'consumer_arjun'
+export type LenderId = 'hero_fincorp' | 'aditya_birla' | 'smfg_india'
+
+export interface Persona {
+  id: SubjectId
+  type: 'merchant' | 'consumer'
+  name: string
+  business: string | null
+  city: string
+  category: string
+  upi: string
+  mobile: string
+  pan_masked: string
+  soundbox_id: string | null
+  tagline: string
+  wallet_balance?: number
+}
+
+export interface ConsentStatus {
+  subject_id: SubjectId
+  active: boolean
+  status: 'GRANTED' | 'REVOKED' | 'NONE'
+  consent_hash: string | null
+  purpose_code: string
+  purpose: string
+  granted_at: string | null
+  expires_at: string | null
+  hash_verified: boolean | null
+}
+
+export interface Features {
+  monthly_gmv: number
+  gmv_90d: number
+  txn_count_90d: number
+  unique_payers: number
+  active_days: number
+  active_days_ratio: number
+  repeat_customer_ratio: number
+  avg_ticket_size: number
+  ticket_cv: number
+  peak_hour_consistency: number
+  weekend_vs_weekday_ratio: number
+  cashflow_volatility_index: number
+}
+
+export interface FraudSummary {
+  reciprocity_ratio: number
+  return_flow_ratio: number
+  round_amount_ratio: number
+  payer_concentration_index: number
+  scc_count: number
+  cycle_count: number
+  loop_volume_inr: number
+  circular_fraud_score: number
+  is_fraud_flagged: boolean
+  loop_proof: string[]
+  evidence: string[]
+}
+
+export interface GraphNode { id: string; label: string; role: 'merchant' | 'colluder' | 'supplier' | 'customer'; volume: number; is_suspicious: boolean }
+export interface GraphEdge { source: string; target: string; amount: number; count: number; round_ratio: number; is_suspicious: boolean }
+export interface FraudGraph extends FraudSummary { graph: { nodes: GraphNode[]; edges: GraphEdge[] } }
+
+export interface ReasonCode { feature: string; points: number; value: number | null; label: string; text: string }
+export interface Scorecard {
+  score: number
+  base_score: number
+  probability_of_default: number
+  reason_codes: ReasonCode[]
+  model_version: string
+  train_auc: number
+  explainer: string
+}
+
+export interface Counterfactual {
+  feature: string
+  action: string
+  score_delta: number
+  new_score: number
+  limit_delta_inr: number
+  apr_delta_pct: number
+  text: string
+}
+
+export interface Offer {
+  lender_id: LenderId
+  lender_name: string
+  highlight: string
+  eligible: boolean
+  min_score: number
+  principal: number
+  apr_pct: number
+  processing_fee_pct: number
+  processing_fee_inr: number
+  total_interest_inr: number
+  tenure_days: number
+  disbursal_tat: string
+  ineligible_reason: string | null
+}
+
+export interface Forecast {
+  history: { date: string; actual: number }[]
+  forecast: { date: string; forecast: number; lower: number; upper: number }[]
+  baseline_daily: number
+  crunch_detected: boolean
+  crunch_gap_inr: number
+  crunch_start: string
+  crunch_end: string
+  crunch_in_days: number
+  message: string
+  method: string
+}
+
+export interface FlexDay {
+  day: number
+  settlement: number
+  fixed_deduction: number
+  fixed_bounce: boolean
+  fixed_bounce_marker: number | null
+  flex_deduction: number
+  flex_shortfall: boolean
+  fixed_outstanding: number
+  flex_outstanding: number
+  fixed_retained: number
+  flex_retained: number
+}
+
+export interface FlexSim {
+  inputs: { principal: number; apr_pct: number; tenure_days: number; flex_pct: number; floor: number; cap: number }
+  total_repayable: number
+  fixed_edi: number
+  avg_flex_deduction: number
+  daily: FlexDay[]
+  hypothetical: boolean
+  summary: {
+    fixed_bounces: number
+    flex_bounces: number
+    bounce_charge_inr: number
+    penalties_saved_inr: number
+    credit_score_hit_avoided_pts: number
+    fixed_paid_30d: number
+    flex_paid_30d: number
+    fixed_days_to_repay: number
+    flex_days_to_repay: number | null
+    days_to_repay_diff: number | null
+    fixed_stress_days: number
+    flex_stress_days: number
+    merchant_survival_uplift_pct: number
+  }
+}
+
+export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'REJECTED_FRAUD' | 'DECLINED_SCORE'
+
+export interface Analysis {
+  decision_id: string
+  merchant: Persona & { pan: string }
+  consent: { hash: string; purpose_code: string; expires_at: string }
+  features: Features
+  fraud: FraudSummary
+  scorecard: Scorecard
+  decision: Decision
+  approved_limit: number
+  base_apr_pct: number
+  rejection: { title: string; summary: string; evidence: string[]; appeal: string } | null
+  counterfactuals: Counterfactual[]
+  offers: Offer[]
+  forecast: Forecast
+  flex_edi: FlexSim
+  latency_ms: number
+}
+
+export interface Kfs {
+  kfs_id: string
+  generated_on: string
+  regulatory_basis: string
+  lender: { name: string; registration: string; type: string }
+  lsp: { name: string; role: string }
+  borrower: { name: string; business: string | null; upi: string }
+  loan: {
+    type: string
+    principal_inr: number
+    nominal_interest_rate_pct: number
+    annual_percentage_rate_pct: number
+    tenure_days: number
+    processing_fee_inr: number
+    processing_fee_note: string
+    total_interest_inr: number
+    total_amount_payable_inr: number
+    net_disbursed_inr: number
+  }
+  repayment: { mode: string; flex_edi_pct: number; daily_floor_inr: number; daily_cap_inr: number; no_sales_day: string; prepayment: string }
+  charges: { penal_charges: string; other_charges: string }
+  cooling_off: { period_days: number; text: string }
+  disbursal: { direct_bank_to_bank: boolean; text: string }
+  grievance_redressal: {
+    nodal_officer_lender: { name: string; email: string; phone: string }
+    nodal_officer_lsp: { name: string; email: string; phone: string }
+    escalation: string
+  }
+  data_privacy: string
+  first_due_date: string
+}
+
+export interface KfsAcceptResult { status: string; decision_id: string; kfs_id: string; message: string; cooling_off_ends: string }
+
+export type CheckoutCategory = 'Electricity Bill' | 'Flight Booking' | 'Hospital'
+export interface CheckoutResult {
+  user_id: string
+  merchant_category: CheckoutCategory
+  category_priority: string
+  checkout_amount: number
+  available_balance: number
+  shortfall_inr: number
+  approved: boolean
+  decision: 'APPROVED' | 'DECLINED'
+  checks: { check: string; pass: boolean; value: number }[]
+  signals: {
+    avg_monthly_salary: number
+    salary_credits_90d: number
+    avg_monthly_spend: number
+    monthly_disposable: number
+    inflow_stability_index: number
+    affordability_ratio: number
+  }
+  offer: null | {
+    product: string
+    lender: string
+    interest_rate_pct: number
+    convenience_fee_inr: number
+    apr_pct: number
+    total_payable_inr: number
+    installments: { n: number; due: string; amount: number; note: string }[]
+    kfs_summary: Record<string, string | number>
+  }
+  latency_ms: number
+}
+
+export interface EconomicsInput {
+  active_soundbox_merchants: number
+  eligible_pct: number
+  offer_conversion_pct: number
+  avg_loan_ticket_inr: number
+  flex_edi_npa_reduction_bps: number
+  fraud_graph_prevention_pct: number
+}
+
+export interface Economics {
+  kpis: {
+    annual_net_revenue_cr: number
+    origination_fee_cr: number
+    servicing_fee_cr: number
+    npa_loss_prevented_cr: number
+    fraud_loss_prevented_cr: number
+    partner_value_cr: number
+    take_rate_upside_cr: number
+    retention_ltv_uplift_cr: number
+    retention_annual_cr: number
+    scoring_cost_cr: number
+    cac_inr: number
+    disbursed_cr: number
+    borrowers: number
+    eligible_merchants: number
+    npa_pulse_pct: number
+    revenue_per_borrower_inr: number
+  }
+  comparison: { metric: string; traditional: number; pulsecredit: number }[]
+  waterfall: { name: string; value: number }[]
+  assumptions: Record<string, string | number>
+}
+
+export interface AuditRow {
+  id: number
+  decision_id: string
+  event_type: string
+  subject: string
+  model_version: string | null
+  score: number | null
+  decision: string | null
+  reason_codes: string[]
+  consent_hash: string | null
+  details: Record<string, unknown>
+  created_at: string
+  prev_hash: string
+  row_hash: string
+}
+
+export interface AuditResponse {
+  chain: { valid: boolean; broken_at_id: number | null; rows: number; head_hash?: string }
+  logs: AuditRow[]
+  consents: { id: number; subject_id: string; purpose_code: string; status: string; consent_hash: string; created_at: string; expires_at: string | null }[]
+}

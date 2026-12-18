@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+@theme {
+  --color-navy: #002970;
+  --color-navy-2: #0a3a8c;
+  --color-cyan: #00baf2;
+  --color-canvas: #f5f7fa;
+  --color-ok: #10b981;
+  --color-warn: #f59e0b;
+  --color-bad: #ef4444;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+body { @apply bg-canvas text-slate-800 antialiased; }
+.card { @apply bg-white rounded-2xl border border-slate-200/80 shadow-[0_1px_2px_rgba(0,41,112,0.06)]; }
+.chip { @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold; }
+.num { font-variant-numeric: tabular-nums; }
+
+@keyframes glow { 0%,100% { opacity: .35 } 50% { opacity: 1 } }
+.edge-glow { animation: glow 1.4s ease-in-out infinite; }
+
+@media print {
+  body * { visibility: hidden; }
+  #kfs-print, #kfs-print * { visibility: visible; }
+  #kfs-print { position: absolute; inset: 0; padding: 24px; }
+  .no-print { display: none !important; }
+}

@@ -1,0 +1,122 @@
+# HANDOVER: Paytm PulseCredit
+
+> Hackathon: Paytm Build for India AI Hackathon, PS 3 (Credit)
+> Last updated: 2026-12-18
+> Project root: `d:\Paytm hackathon\` (`backend/` and `frontend/` sit directly in the root)
+
+---
+
+## 0. CURRENT STATUS (read this first)
+
+| Area | Status |
+|---|---|
+| Spec / requirements | ✅ Final (section 2 is kept for reference) |
+| Backend (FastAPI, 11 modules) | ✅ Done and verified (22/22 API smoke checks pass) |
+| Frontend (React + Vite + TS, 4 tabs) | ✅ Done; `npm run build` gives 0 TS errors |
+| Browser E2E (all personas and tabs) | ✅ 0 console errors; personas render correctly, including on rapid switching |
+| README (Mermaid), start.bat, start.sh | ✅ Done |
+| Round-1 pitch | ✅ `PITCH.md` (see the note in section 6) |
+
+**How to run:** double-click `start.bat` (Windows), or run `./start.sh`. The UI is at http://localhost:5173 and the API docs at http://localhost:8000/docs.
+**How to verify:** with the backend running, `backend\.venv\Scripts\python smoke_test.py` should end with `FAILURES: 0`.
+
+---
+
+## 1. Hard rules (keep these)
+1. **No static mocks.** The backend computes every number. The frontend contains only the checkout bill presets and the economics slider defaults.
+2. **Deterministic data**: fixed seeds (`101/202/303/404`). Changing a generator changes the demo numbers, so re-check the targets in section 4.
+3. **Paytm is only an LSP.** NBFC partners lend. The lender terms are simulated and labelled as such.
+4. **Security is enforced in code** (consent, RBAC, masking, validation, rate limit, hash-chained audit).
+5. If the xgboost wheel fails, sklearn GBC with occlusion attribution takes over automatically (`scorecard_ml.HAVE_XGB`).
+
+---
+
+## 2. What was built (file map)
+
+### Backend `backend/`
+| File | What it does |
+|---|---|
+| `main.py` | FastAPI app: routes, strict Pydantic v2 models (`extra=forbid`), CORS, middleware, lifespan (DB init + model training + cache warm-up) |
+| `data_generator.py` | Seeded 90-day UPI telemetry for 4 personas. `daily_settlements()` gives a 90-point series |
+| `feature_engine.py` | 12 cash-flow features + Holt damped-trend × DOW 14-day forecast + crunch detection |
+| `fraud_graph.py` | NetworkX DiGraph, SCCs, `simple_cycles(length_bound=4)`, reciprocity/round/concentration, fraud score, nodes/edges JSON (HMAC-tokenised ids, masked labels) |
+| `scorecard_ml.py` | XGBoost (monotone constraints) on 6,000 synthetic MSMEs. TreeSHAP gives points: `score = 660 − (22.5/ln2)·Δlog-odds`. Also the limit/APR policy and the counterfactual advisor |
+| `flex_edi_engine.py` | 30-day Fixed vs Flex replay: bounces, ₹236 fee, stress days, days to repay |
+| `kfs_engine.py` | 3 simulated NBFCs (Hero FinCorp / Aditya Birla / SMFG), neutral menu, full KFS JSON |
+| `checkout_engine.py` | Consumer "Pay in 3": salary stability, affordability, line limit, latency_ms |
+| `unit_economics.py` | Paytm P&L: origination 2%, servicing 0.75%, NPA/fraud saved, retention LTV, ₹0 CAC; every assumption is returned |
+| `security.py` | Masking (UPI/PAN/mobile), HMAC tokenize, `require_role`, `require_consent`, rate limiter (100/min/IP), security headers |
+| `database.py` | SQLite `consent_ledger` (SHA-256 payload hash, expiry, revoke) and `audit_logs` (hash chain + triggers that block UPDATE/DELETE), `verify_chain()` |
+| `pulsecredit.db` | Created at runtime. Delete it to reset the consent and audit state |
+
+### Frontend `frontend/src/`
+| File | What it does |
+|---|---|
+| `App.tsx` | Top bar (persona switcher, DPDP consent pill with revoke/grant, role toggle), tabs, consent gate, stale-response guard (`reqId`) |
+| `api/client.ts`, `api/types.ts` | Typed client; sends `X-Role`; `ApiError` keeps the HTTP status |
+| `components/MerchantView.tsx` | KPIs, score gauge, approval/rejection card, Flex-EDI slider (live API), lender cards, counterfactuals, crunch alert |
+| `components/KfsModal.tsx` | RBI KFS viewer, print (print CSS), JSON download, mandatory cooling-off checkbox, then accept |
+| `components/RiskUnderwriterView.tsx` | Score attribution bar chart, fraud graph, cash-flow + forecast chart, Fixed vs Flex chart, audit/consent tables. Panels stay locked for MERCHANT, with a "probe 403" button |
+| `components/FraudGraphCanvas.tsx` | Custom SVG radial graph with glowing red loop edges and hover tooltips |
+| `components/CheckoutCreditView.tsx` | Phone-style checkout, 3 bills, live latency, checks, "Pay in 3" |
+| `components/PaytmProfitView.tsx` | 6 sliders → KPIs, comparison bar chart, revenue build-up |
+| `vite.config.ts` | Tailwind v4 plugin + `/api` proxy to :8000 |
+
+### Root
+`README.md` (architecture, demo, security table) · `start.bat` / `start.sh` · `smoke_test.py` · `PITCH.md` · `.gitignore`
+
+---
+
+## 3. API endpoints
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/health` | model version, AUC, audit-chain validity |
+| GET | `/api/personas` | masked when the role is RISK_OFFICER |
+| GET / POST | `/api/consent/{id}`, `/api/consent/toggle` | `{subject_id, action: grant/revoke}` |
+| GET | `/api/merchant/{id}/analyze` | **consent required**. Full payload + audit log entry |
+| POST | `/api/flex-edi/simulate` | `flex_pct` 5–15, otherwise 422 |
+| GET / POST | `/api/kfs/{merchant}/{lender}`, `/api/kfs/accept` | accept requires `cooling_off_acknowledged=true` |
+| POST | `/api/checkout/evaluate` | `consumer_arjun` only; needs that user's consent |
+| POST | `/api/economics/simulate` | strict ranges |
+| GET | `/api/risk/fraud-graph?merchant_id=` | **RISK_OFFICER** only |
+| GET | `/api/risk/audit-logs` | **RISK_OFFICER** only |
+
+---
+
+## 4. Verified demo numbers (re-check these if you change the generators or the model)
+| Persona | Score | Decision | Key numbers |
+|---|---|---|---|
+| kirana_ramesh | 784 | AUTO_APPROVED | ₹60,000 limit, 73% repeat, 88/90 days, crunch ₹6,800 in 5 days |
+| electronics_priya | 691 | APPROVED_FLEX_EDI | ₹80,000; Fixed **7** bounces vs Flex **0**; +23.3% survival |
+| fraud_vikram | 489 | REJECTED_FRAUD | fraud 85/100, 36 loops, reciprocity 58%, "-113 pts" |
+| consumer_arjun | n/a | APPROVED (all 3 bills) | about 0.1–6ms server latency |
+| economics (defaults) | n/a | n/a | ≈ ₹98.6 Cr annual net revenue |
+
+---
+
+## 5. Task checklist
+- [x] Phase 1: scaffold (venv + deps incl. xgboost; Vite React-TS + Tailwind v4 + recharts + lucide)
+- [x] Phase 2: backend core (data, features, fraud graph, scorecard, Flex-EDI, KFS, economics, checkout)
+- [x] Phase 3: security & data (consent ledger, hash-chained audit, RBAC, masking, rate limit, headers)
+- [x] Phase 4: frontend (all 4 tabs, KFS modal, SVG fraud graph)
+- [x] Phase 5: README + start scripts
+- [x] Phase 6: one-page pitch (`PITCH.md`)
+- [x] Phase 7: verification (smoke test 22/22; `npm run build` gives 0 TS errors; headless Chrome E2E with 0 console errors; revoke gives 403 and re-grant gives 200; MERCHANT on risk endpoints gives 403; negative input gives 422)
+
+---
+
+## 6. Known limitations / ideas for the next person
+- **PITCH.md**: the hackathon's official "8 guidelines" were not available, so the pitch uses 8 standard sections. Re-map it to the official template.
+- The bundle is about 780 KB (recharts). Code-split with `React.lazy` per tab if needed. It does not affect the demo.
+- The rate limiter and caches are in-memory (single process). For production use Redis and multiple workers.
+- Every `analyze` call writes an audit row (by design). Delete `backend/pulsecredit.db` to reset before a demo.
+- Lender names are real companies used illustratively; their terms are simulated. Keep the "(simulated)" labels.
+- Possible next features: Account Aggregator / GST inputs, a model monitoring page (PSI drift), multi-language merchant UI (Hindi), a consent-expiry banner.
+
+---
+
+## 7. Log
+| Date | Who | What was done | Blockers / notes |
+|---|---|---|---|
+| 2026-12-18 | Claude | Wrote the handover from the requirements prompt | none |
+| 2026-12-18 | Claude | Built all phases 1–7. Calibrated the scorecard (PDO 22.5, base 660), fixed a persona race in the frontend (stale-response guard), RBAC panels locked for MERCHANT, verified via smoke test + headless E2E | none |

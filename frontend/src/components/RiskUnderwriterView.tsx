@@ -1,0 +1,245 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, Legend, Line, ReferenceArea, ReferenceLine,
+  ResponsiveContainer, Scatter, Tooltip, XAxis, YAxis,
+} from 'recharts'
+import { AlertOctagon, BarChart3, Database, GitFork, Link2, ShieldAlert, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
+import { api, ApiError, inr, inrShort, pct } from '../api/client'
+import type { Analysis, AuditResponse, FraudGraph, MerchantId, Role } from '../api/types'
+import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
+import FraudGraphCanvas from './FraudGraphCanvas'
+
+const money = (v: unknown) => inr(Number(v))
+const shortDate = (d: string) => d.slice(5)
+
+export default function RiskUnderwriterView({ analysis, merchantId, role, auditTick, onSwitchRole }: {
+  analysis: Analysis; merchantId: MerchantId; role: Role; auditTick: number; onSwitchRole: () => void
+}) {
+  const a = analysis
+  const [graph, setGraph] = useState<FraudGraph | null>(null)
+  const [graphErr, setGraphErr] = useState<string | null>(null)
+  const [audit, setAudit] = useState<AuditResponse | null>(null)
+  const [auditErr, setAuditErr] = useState<string | null>(null)
+
+  const isRisk = role === 'RISK_OFFICER'
+  const fmtErr = (e: unknown) => (e instanceof ApiError ? `${e.status}: ${e.message}` : String(e))
+  const loadGraph = useCallback(() => {
+    setGraph(null); setGraphErr(null)
+    api.fraudGraph(merchantId).then(setGraph).catch((e) => setGraphErr(fmtErr(e)))
+  }, [merchantId])
+  const loadAudit = useCallback(() => {
+    setAuditErr(null)
+    api.auditLogs().then(setAudit).catch((e) => { setAudit(null); setAuditErr(fmtErr(e)) })
+  }, [])
+
+  // As MERCHANT the panels stay locked: the forbidden call runs only when the user clicks the probe button
+  useEffect(() => { setGraph(null); setGraphErr(null); if (isRisk) loadGraph() }, [isRisk, loadGraph])
+  useEffect(() => { setAudit(null); setAuditErr(null); if (isRisk) loadAudit() }, [isRisk, loadAudit, auditTick])
+
+  const switchBtn = !isRisk && (
+    <button onClick={onSwitchRole} className="rounded-lg bg-navy px-3 py-1.5 text-xs font-semibold text-white">Switch to Risk Officer role</button>
+  )
+  const locked = (probe: () => void, what: string) => (
+    <div className="rounded-xl border border-dashed border-slate-300 bg-canvas p-6 text-center text-sm text-slate-600">
+      <div className="font-semibold text-navy">🔒 {what} is restricted to the RISK_OFFICER role</div>
+      <div className="mt-1 text-xs">The API enforces the X-Role header. Probe it to see the live 403, or switch roles.</div>
+      <div className="mt-3 flex justify-center gap-2">
+        <button onClick={probe} className="rounded-lg border border-bad/40 px-3 py-1.5 text-xs font-semibold text-bad">Call API as MERCHANT (expect 403)</button>
+        {switchBtn}
+      </div>
+    </div>
+  )
+
+  const reasons = [...a.scorecard.reason_codes].sort((x, y) => y.points - x.points)
+    .map((r) => ({ ...r, axis: `${r.label}  (${r.points > 0 ? '+' : ''}${r.points})` }))
+  const fc = a.forecast
+  const cashData = [
+    ...fc.history.map((h) => ({ date: h.date, actual: h.actual })),
+    ...fc.forecast.map((f) => ({ date: f.date, forecast: f.forecast, band: [f.lower, f.upper] as [number, number] })),
+  ]
+  const flex = a.flex_edi
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold uppercase tracking-wider text-cyan">Paytm Risk · NBFC Partner Console</div>
+          <h1 className="text-2xl font-bold text-navy">{a.merchant.business}</h1>
+          <div className="text-sm text-slate-500">
+            {a.merchant.upi} · PAN {a.merchant.pan} · {a.merchant.mobile} · consent {a.consent.hash.slice(0, 12)}…
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <Badge tone={a.decision === 'REJECTED_FRAUD' ? 'bad' : a.decision === 'APPROVED_FLEX_EDI' ? 'warn' : 'ok'}>{a.decision.replaceAll('_', ' ')}</Badge>
+          <Badge tone="slate">{a.scorecard.model_version}</Badge>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
+        <Kpi label="PulseCredit Score" value={a.scorecard.score} sub={`PD ${(a.scorecard.probability_of_default * 100).toFixed(2)}% · AUC ${a.scorecard.train_auc}`}
+          tone={a.scorecard.score >= 700 ? 'ok' : a.scorecard.score >= 600 ? 'warn' : 'bad'} />
+        <Kpi label="Approved Limit" value={a.approved_limit ? inr(a.approved_limit) : 'Blocked'} sub={`Base APR ${a.base_apr_pct}%`} tone={a.approved_limit ? 'navy' : 'bad'} />
+        <Kpi label="Circular-Fraud Score" value={`${a.fraud.circular_fraud_score}`} sub={`${a.fraud.cycle_count} loops · ${a.fraud.scc_count} SCCs`}
+          tone={a.fraud.is_fraud_flagged ? 'bad' : 'ok'} />
+        <Kpi label="14-Day Crunch" value={fc.crunch_detected ? inr(fc.crunch_gap_inr) : 'None'} sub={fc.crunch_detected ? `in ${fc.crunch_in_days} days` : 'stable outlook'}
+          tone={fc.crunch_detected ? 'warn' : 'ok'} />
+        <Kpi label="Penalties Saved (30d)" value={inr(flex.summary.penalties_saved_inr)} sub={`${flex.summary.fixed_bounces} → ${flex.summary.flex_bounces} bounces`} tone="ok" />
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-5">
+        <Card className="xl:col-span-2" title="Explainable scorecard: point attribution" icon={<BarChart3 className="h-4 w-4 text-cyan" />}
+          right={<span className="text-[11px] text-slate-400">{a.scorecard.explainer}</span>}>
+          <div className="mb-2 text-xs text-slate-500">
+            Base <b className="text-navy">{a.scorecard.base_score}</b> + Σ factors = <b className="text-navy">{a.scorecard.score}</b>
+          </div>
+          <ResponsiveContainer width="100%" height={Math.max(260, reasons.length * 34)}>
+            <BarChart data={reasons} layout="vertical" margin={{ left: 8, right: 30 }}>
+              <CartesianGrid horizontal={false} stroke="#EEF2F7" />
+              <XAxis type="number" tick={{ fontSize: 11 }} />
+              <YAxis type="category" dataKey="axis" width={215} tick={{ fontSize: 11, fill: '#334155' }} />
+              <ReferenceLine x={0} stroke="#94A3B8" />
+              <Tooltip formatter={(v) => [`${Number(v) > 0 ? '+' : ''}${v} pts`, 'Contribution']} />
+              <Bar dataKey="points" radius={[3, 3, 3, 3]}>
+                {reasons.map((r) => <Cell key={r.feature} fill={r.points >= 0 ? '#10B981' : '#EF4444'} />)}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </Card>
+
+        <Card className="xl:col-span-3" title="Circular-trading fraud graph" icon={<GitFork className="h-4 w-4 text-cyan" />}
+          right={graph && (graph.is_fraud_flagged
+            ? <Badge tone="bad"><ShieldAlert className="h-3.5 w-3.5" /> FLAGGED · {graph.circular_fraud_score}/100</Badge>
+            : <Badge tone="ok"><ShieldCheck className="h-3.5 w-3.5" /> Clean · {graph.circular_fraud_score}/100</Badge>)}>
+          {graphErr && <ErrorBox error={`RBAC enforced by the API: ${graphErr}`} action={switchBtn} />}
+          {!isRisk && !graphErr && locked(loadGraph, 'The fraud graph')}
+          {isRisk && !graph && !graphErr && <Spinner label="Building NetworkX money-flow graph…" />}
+          {graph && (
+            <>
+              <FraudGraphCanvas nodes={graph.graph.nodes} edges={graph.graph.edges} />
+              <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4">
+                <Metric k="Reciprocity" v={pct(graph.reciprocity_ratio)} bad={graph.reciprocity_ratio > 0.1} />
+                <Metric k="Round amounts" v={pct(graph.round_amount_ratio)} bad={graph.round_amount_ratio > 0.15} />
+                <Metric k="Top-5 payer share" v={pct(graph.payer_concentration_index)} bad={graph.payer_concentration_index > 0.35} />
+                <Metric k="Loop volume" v={inrShort(graph.loop_volume_inr)} bad={graph.loop_volume_inr > 0} />
+              </div>
+              {graph.loop_proof.length > 0 && (
+                <div className="mt-3 rounded-xl bg-red-50 p-3 text-xs text-red-800">
+                  <div className="mb-1 flex items-center gap-1 font-semibold"><AlertOctagon className="h-4 w-4" /> Loop proof (masked handles)</div>
+                  {graph.loop_proof.map((p) => <div key={p} className="font-mono">{p}</div>)}
+                </div>
+              )}
+            </>
+          )}
+        </Card>
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        <Card title="90-day cash flow + 14-day dip forecast" icon={<TrendingDown className="h-4 w-4 text-cyan" />}
+          right={fc.crunch_detected ? <Badge tone="warn">Crunch {shortDate(fc.crunch_start)} → {shortDate(fc.crunch_end)}</Badge> : <Badge tone="ok">No crunch</Badge>}>
+          <ResponsiveContainer width="100%" height={300}>
+            <ComposedChart data={cashData} margin={{ left: 4, right: 8 }}>
+              <defs>
+                <linearGradient id="gAct" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#002970" stopOpacity={0.35} />
+                  <stop offset="100%" stopColor="#002970" stopOpacity={0.02} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid stroke="#EEF2F7" vertical={false} />
+              <XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 10 }} minTickGap={24} />
+              <YAxis tickFormatter={(v) => inrShort(Number(v))} tick={{ fontSize: 10 }} width={56} />
+              <Tooltip formatter={(v, n) => [Array.isArray(v) ? `${money(v[0])} – ${money(v[1])}` : money(v), String(n)]} labelFormatter={(l) => String(l)} />
+              {fc.crunch_detected && <ReferenceArea x1={fc.crunch_start} x2={fc.crunch_end} fill="#F59E0B" fillOpacity={0.18} stroke="#F59E0B" strokeDasharray="3 3"
+                label={{ value: `Gap ${inrShort(fc.crunch_gap_inr)}`, position: 'insideTop', fontSize: 11, fill: '#B45309' }} />}
+              <ReferenceLine y={fc.baseline_daily} stroke="#94A3B8" strokeDasharray="4 4" />
+              <Area type="monotone" dataKey="actual" name="Daily settlement" stroke="#002970" fill="url(#gAct)" strokeWidth={1.5} />
+              <Area type="monotone" dataKey="band" name="Forecast band" stroke="none" fill="#00BAF2" fillOpacity={0.15} />
+              <Line type="monotone" dataKey="forecast" name="Forecast" stroke="#00BAF2" strokeWidth={2.5} dot={{ r: 2 }} />
+            </ComposedChart>
+          </ResponsiveContainer>
+          <div className="mt-1 text-xs text-slate-500">{fc.message} · <i>{fc.method}</i></div>
+        </Card>
+
+        <Card title="Fixed EDI vs AI Flex-EDI: 30-day replay" icon={<Waves className="h-4 w-4 text-cyan" />}
+          right={<Badge tone="ok">₹{flex.summary.penalties_saved_inr.toLocaleString('en-IN')} saved · +{flex.summary.merchant_survival_uplift_pct}% survival</Badge>}>
+          <ResponsiveContainer width="100%" height={300}>
+            <ComposedChart data={flex.daily} margin={{ left: 4, right: 8 }}>
+              <CartesianGrid stroke="#EEF2F7" vertical={false} />
+              <XAxis dataKey="day" tick={{ fontSize: 10 }} />
+              <YAxis tickFormatter={(v) => inrShort(Number(v))} tick={{ fontSize: 10 }} width={56} />
+              <Tooltip formatter={(v, n) => [money(v), String(n)]} labelFormatter={(l) => `Day ${l}`} />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Bar dataKey="settlement" name="Daily UPI settlement" fill="#CBD5E1" radius={[3, 3, 0, 0]} />
+              <ReferenceLine y={flex.fixed_edi} stroke="#002970" strokeDasharray="5 4" label={{ value: `Fixed EDI ${inr(flex.fixed_edi)}`, fontSize: 10, fill: '#002970', position: 'insideTopRight' }} />
+              <Line type="monotone" dataKey="flex_deduction" name="Flex-EDI deduction" stroke="#00BAF2" strokeWidth={2.5} dot={false} />
+              <Line type="stepAfter" dataKey="fixed_deduction" name="Fixed EDI collected" stroke="#002970" strokeWidth={1.5} dot={false} />
+              <Scatter dataKey="fixed_bounce_marker" name="Fixed EDI bounce (₹236)" fill="#EF4444" shape="cross" />
+            </ComposedChart>
+          </ResponsiveContainer>
+          <div className="mt-2 grid grid-cols-4 gap-2">
+            <Metric k="Fixed bounces" v={String(flex.summary.fixed_bounces)} bad={flex.summary.fixed_bounces > 0} />
+            <Metric k="Flex bounces" v={String(flex.summary.flex_bounces)} bad={flex.summary.flex_bounces > 0} />
+            <Metric k="Stress days F/X" v={`${flex.summary.fixed_stress_days} / ${flex.summary.flex_stress_days}`} />
+            <Metric k="Score hit avoided" v={`${flex.summary.credit_score_hit_avoided_pts} pts`} />
+          </div>
+          {flex.hypothetical && <div className="mt-2 text-xs text-slate-500">Hypothetical ₹50,000 loan; the merchant is not eligible.</div>}
+        </Card>
+      </div>
+
+      <Card title="Immutable audit trail & DPDP consent ledger" icon={<Database className="h-4 w-4 text-cyan" />}
+        right={audit && (audit.chain.valid
+          ? <Badge tone="ok"><Link2 className="h-3.5 w-3.5" /> Hash chain verified · {audit.chain.rows} rows</Badge>
+          : <Badge tone="bad">Chain broken at row {audit.chain.broken_at_id}</Badge>)}>
+        {auditErr && <ErrorBox error={`RBAC enforced by the API: ${auditErr}`} action={switchBtn} />}
+        {!isRisk && !auditErr && locked(loadAudit, 'The audit trail')}
+        {audit && (
+          <div className="grid gap-5 xl:grid-cols-3">
+            <div className="overflow-x-auto xl:col-span-2">
+              <table className="w-full text-left text-xs">
+                <thead className="text-[11px] uppercase text-slate-500">
+                  <tr className="border-b border-slate-200">
+                    <th className="py-2 pr-2">Time</th><th className="pr-2">Event</th><th className="pr-2">Subject (masked)</th>
+                    <th className="pr-2">Score</th><th className="pr-2">Decision</th><th className="pr-2">Consent hash</th><th>Row hash</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {audit.logs.slice(0, 14).map((r) => (
+                    <tr key={r.id} className="border-b border-slate-100 align-top" title={r.reason_codes.join('\n')}>
+                      <td className="num py-1.5 pr-2 text-slate-500">{new Date(r.created_at).toLocaleTimeString('en-IN')}</td>
+                      <td className="pr-2 font-medium text-navy">{r.event_type}</td>
+                      <td className="pr-2 font-mono">{r.subject}</td>
+                      <td className="num pr-2">{r.score ?? '—'}</td>
+                      <td className="pr-2">{r.decision ?? '—'}</td>
+                      <td className="pr-2 font-mono text-slate-500">{r.consent_hash ? r.consent_hash.slice(0, 10) + '…' : '—'}</td>
+                      <td className="font-mono text-slate-400">{r.row_hash.slice(0, 10)}…</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div>
+              <div className="mb-2 text-xs font-semibold uppercase text-slate-500">Consent ledger (SQLite)</div>
+              <ul className="space-y-1.5 text-xs">
+                {audit.consents.slice(0, 10).map((c) => (
+                  <li key={c.id} className="flex items-center justify-between gap-2 rounded-lg bg-canvas px-2.5 py-1.5">
+                    <span className="font-medium text-slate-700">{c.subject_id}</span>
+                    <Badge tone={c.status === 'GRANTED' ? 'ok' : 'bad'}>{c.status}</Badge>
+                    <span className="font-mono text-slate-400">{c.consent_hash.slice(0, 8)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+      </Card>
+    </div>
+  )
+}
+
+function Metric({ k, v, bad }: { k: string; v: string; bad?: boolean }) {
+  return (
+    <div className="rounded-lg bg-canvas px-3 py-2">
+      <div className="text-[10px] font-semibold uppercase text-slate-500">{k}</div>
+      <div className={`num text-sm font-bold ${bad ? 'text-bad' : 'text-navy'}`}>{v}</div>
+    </div>
+  )
+}

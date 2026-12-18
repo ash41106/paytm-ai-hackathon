@@ -1,0 +1,65 @@
+import type {
+  Analysis, AuditResponse, CheckoutCategory, CheckoutResult, ConsentStatus, Economics, EconomicsInput,
+  FlexSim, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
+} from './types'
+
+/** Error with the HTTP status, so views can show a 403 (RBAC / consent) differently from a crash. */
+export class ApiError extends Error {
+  status: number
+  code?: string
+  constructor(status: number, message: string, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+let currentRole: Role = 'MERCHANT'
+export const setRole = (r: Role) => { currentRole = r }
+
+async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-Role': currentRole },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const d = (data as { detail?: unknown }).detail
+    let msg = `HTTP ${res.status}`
+    let code: string | undefined
+    if (typeof d === 'string') msg = d
+    else if (Array.isArray(d)) msg = d.map((e: { msg?: string }) => e.msg).join('; ')
+    else if (d && typeof d === 'object') {
+      msg = (d as { message?: string }).message ?? msg
+      code = (d as { code?: string }).code
+    }
+    throw new ApiError(res.status, msg, code)
+  }
+  return data as T
+}
+
+export const api = {
+  personas: () => request<Persona[]>('GET', '/api/personas'),
+  consent: (id: SubjectId) => request<ConsentStatus>('GET', `/api/consent/${id}`),
+  toggleConsent: (subject_id: SubjectId, action: 'grant' | 'revoke') =>
+    request<ConsentStatus>('POST', '/api/consent/toggle', { subject_id, action }),
+  analyze: (id: MerchantId) => request<Analysis>('GET', `/api/merchant/${id}/analyze`),
+  flexSim: (merchant_id: MerchantId, flex_pct: number, principal?: number) =>
+    request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}) }),
+  kfs: (id: MerchantId, lender: LenderId, flex_pct: number) =>
+    request<Kfs>('GET', `/api/kfs/${id}/${lender}?flex_pct=${flex_pct}`),
+  acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number, cooling_off_acknowledged: boolean) =>
+    request<KfsAcceptResult>('POST', '/api/kfs/accept', { merchant_id, lender_id, flex_pct, cooling_off_acknowledged }),
+  checkout: (merchant_category: CheckoutCategory, checkout_amount: number) =>
+    request<CheckoutResult>('POST', '/api/checkout/evaluate', { user_id: 'consumer_arjun', merchant_category, checkout_amount }),
+  economics: (input: EconomicsInput) => request<Economics>('POST', '/api/economics/simulate', input),
+  fraudGraph: (id: MerchantId) => request<FraudGraph>('GET', `/api/risk/fraud-graph?merchant_id=${id}`),
+  auditLogs: () => request<AuditResponse>('GET', '/api/risk/audit-logs?limit=60'),
+}
+
+export const inr = (n: number, digits = 0) =>
+  '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: digits, minimumFractionDigits: digits })
+export const inrShort = (n: number) =>
+  n >= 1e7 ? `₹${(n / 1e7).toFixed(2)} Cr` : n >= 1e5 ? `₹${(n / 1e5).toFixed(2)}L` : n >= 1e3 ? `₹${(n / 1e3).toFixed(1)}K` : `₹${Math.round(n)}`
+export const pct = (n: number, d = 0) => `${(n * 100).toFixed(d)}%`

@@ -1,0 +1,176 @@
+"""SQLite DPDP consent ledger and the hash-chained (tamper-evident) underwriting audit trail."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+DB_PATH = Path(os.environ.get("PULSE_DB_PATH") or Path(__file__).with_name("pulsecredit.db"))
+_lock = threading.Lock()
+
+PURPOSE_CODE = "CREDIT_UW_90D"
+PURPOSE_TEXT = "Analyze 90-day Soundbox UPI cash flows for credit eligibility"
+CONSENT_TTL_DAYS = 180
+GENESIS = "0" * 64
+
+
+def _conn() -> sqlite3.Connection:
+    c = sqlite3.connect(DB_PATH, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db() -> None:
+    with _lock, _conn() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS consent_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id TEXT NOT NULL,
+            purpose_code TEXT NOT NULL,
+            purpose_text TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('GRANTED','REVOKED')),
+            payload TEXT NOT NULL,
+            consent_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            model_version TEXT,
+            score INTEGER,
+            decision TEXT,
+            reason_codes TEXT,
+            consent_hash TEXT,
+            details TEXT,
+            created_at TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            row_hash TEXT NOT NULL
+        );
+        -- the audit trail is append-only: block UPDATE and DELETE at the database level
+        CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_logs
+            BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_logs
+            BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
+        """)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _sha(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# ---------------- Consent ----------------
+def record_consent(subject_id: str, action: str) -> dict[str, Any]:
+    status = "GRANTED" if action == "grant" else "REVOKED"
+    now = _now()
+    expires = (now + timedelta(days=CONSENT_TTL_DAYS)).isoformat() if status == "GRANTED" else None
+    payload = {
+        "subject_id": subject_id, "purpose_code": PURPOSE_CODE, "purpose": PURPOSE_TEXT,
+        "status": status, "timestamp": now.isoformat(), "expires_at": expires,
+        "data_scope": ["soundbox_settlements_90d", "upi_inflows_90d", "upi_outflows_90d"],
+        "nonce": uuid.uuid4().hex,
+    }
+    payload_s = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    h = _sha(payload_s)
+    with _lock, _conn() as c:
+        c.execute("INSERT INTO consent_ledger(subject_id,purpose_code,purpose_text,status,payload,consent_hash,created_at,expires_at)"
+                  " VALUES (?,?,?,?,?,?,?,?)",
+                  (subject_id, PURPOSE_CODE, PURPOSE_TEXT, status, payload_s, h, now.isoformat(), expires))
+    append_audit(f"CONSENT_{status}", subject_id, consent_hash=h, details={"purpose_code": PURPOSE_CODE})
+    return consent_status(subject_id)
+
+
+def get_active_consent(subject_id: str) -> dict[str, Any] | None:
+    """The latest ledger row decides. It must be GRANTED, unexpired, and its hash must re-verify."""
+    with _conn() as c:
+        r = c.execute("SELECT * FROM consent_ledger WHERE subject_id=? AND purpose_code=? ORDER BY id DESC LIMIT 1",
+                      (subject_id, PURPOSE_CODE)).fetchone()
+    if not r or r["status"] != "GRANTED":
+        return None
+    if r["expires_at"] and datetime.fromisoformat(r["expires_at"]) < _now():
+        return None
+    if _sha(r["payload"]) != r["consent_hash"]:  # tampered ledger row
+        return None
+    return dict(r)
+
+
+def consent_status(subject_id: str) -> dict[str, Any]:
+    with _conn() as c:
+        r = c.execute("SELECT * FROM consent_ledger WHERE subject_id=? ORDER BY id DESC LIMIT 1", (subject_id,)).fetchone()
+    active = get_active_consent(subject_id)
+    return {
+        "subject_id": subject_id,
+        "active": active is not None,
+        "status": r["status"] if r else "NONE",
+        "consent_hash": r["consent_hash"] if r else None,
+        "purpose_code": PURPOSE_CODE,
+        "purpose": PURPOSE_TEXT,
+        "granted_at": r["created_at"] if r else None,
+        "expires_at": r["expires_at"] if r else None,
+        "hash_verified": bool(active) if r and r["status"] == "GRANTED" else None,
+    }
+
+
+def list_consents(limit: int = 50) -> list[dict[str, Any]]:
+    with _conn() as c:
+        rows = c.execute("SELECT id,subject_id,purpose_code,status,consent_hash,created_at,expires_at FROM consent_ledger ORDER BY id DESC LIMIT ?",
+                         (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------- Audit trail ----------------
+def append_audit(event_type: str, subject: str, *, model_version: str | None = None, score: int | None = None,
+                 decision: str | None = None, reason_codes: list[str] | None = None,
+                 consent_hash: str | None = None, details: dict | None = None) -> str:
+    decision_id = f"DEC-{_now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:10].upper()}"
+    created = _now().isoformat()
+    rc = json.dumps(reason_codes or [], ensure_ascii=False)
+    det = json.dumps(details or {}, ensure_ascii=False, sort_keys=True)
+    with _lock, _conn() as c:
+        last = c.execute("SELECT row_hash FROM audit_logs ORDER BY id DESC LIMIT 1").fetchone()
+        prev = last["row_hash"] if last else GENESIS
+        body = "|".join([decision_id, event_type, subject, model_version or "", str(score if score is not None else ""),
+                         decision or "", rc, consent_hash or "", det, created, prev])
+        row_hash = _sha(body)
+        c.execute("INSERT INTO audit_logs(decision_id,event_type,subject,model_version,score,decision,reason_codes,consent_hash,details,created_at,prev_hash,row_hash)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (decision_id, event_type, subject, model_version, score, decision, rc, consent_hash, det, created, prev, row_hash))
+    return decision_id
+
+
+def verify_chain() -> dict[str, Any]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM audit_logs ORDER BY id ASC").fetchall()
+    prev = GENESIS
+    for r in rows:
+        body = "|".join([r["decision_id"], r["event_type"], r["subject"], r["model_version"] or "",
+                         str(r["score"] if r["score"] is not None else ""), r["decision"] or "", r["reason_codes"],
+                         r["consent_hash"] or "", r["details"], r["created_at"], prev])
+        if r["prev_hash"] != prev or _sha(body) != r["row_hash"]:
+            return {"valid": False, "broken_at_id": r["id"], "rows": len(rows)}
+        prev = r["row_hash"]
+    return {"valid": True, "broken_at_id": None, "rows": len(rows), "head_hash": prev}
+
+
+def list_audit(limit: int = 100) -> list[dict[str, Any]]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["reason_codes"] = json.loads(d["reason_codes"] or "[]")
+        d["details"] = json.loads(d["details"] or "{}")
+        out.append(d)
+    return out

@@ -1,0 +1,236 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  BadgeCheck, Ban, Building2, CalendarClock, Gauge, Lightbulb, Repeat, Sparkles, TrendingDown, Wallet,
+} from 'lucide-react'
+import { api, inr, inrShort, pct } from '../api/client'
+import type { Analysis, FlexSim, LenderId, MerchantId, Offer } from '../api/types'
+import { Badge, Card, Kpi, ScoreGauge } from './ui'
+import KfsModal from './KfsModal'
+
+export default function MerchantView({ analysis, merchantId, onAccepted }: {
+  analysis: Analysis; merchantId: MerchantId; onAccepted: () => void
+}) {
+  const a = analysis
+  const f = a.features
+  const rejected = a.decision === 'REJECTED_FRAUD' || a.decision === 'DECLINED_SCORE'
+  const [flexPct, setFlexPct] = useState(8)
+  const [sim, setSim] = useState<FlexSim>(a.flex_edi)
+  const [kfsLender, setKfsLender] = useState<LenderId | null>(null)
+  const timer = useRef<number | undefined>(undefined)
+
+  useEffect(() => { setSim(a.flex_edi); setFlexPct(8) }, [a])
+
+  const onSlide = (v: number) => {
+    setFlexPct(v)
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => {
+      api.flexSim(merchantId, v).then(setSim).catch(() => undefined)
+    }, 180)
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold uppercase tracking-wider text-cyan">Merchant App · Paytm for Business</div>
+          <h1 className="text-2xl font-bold text-navy">Namaste, {a.merchant.name.split(' ')[0]} 👋</h1>
+          <div className="text-sm text-slate-500">{a.merchant.business} · {a.merchant.city} · Soundbox {a.merchant.soundbox_id}</div>
+        </div>
+        <div className="text-right text-xs text-slate-400">
+          Decision {a.decision_id} · computed in {a.latency_ms} ms
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
+        <Kpi label="90-Day UPI GMV" value={inrShort(f.gmv_90d)} sub={`${f.txn_count_90d.toLocaleString('en-IN')} Soundbox txns`} />
+        <Kpi label="Monthly GMV" value={inrShort(f.monthly_gmv)} sub={`Avg ticket ${inr(f.avg_ticket_size)}`} />
+        <Kpi label="Repeat Customers" value={pct(f.repeat_customer_ratio)} sub={`${f.unique_payers} unique payers`}
+          tone={f.repeat_customer_ratio > 0.5 ? 'ok' : 'warn'} />
+        <Kpi label="Active Days" value={`${f.active_days}/90`} sub={`Volatility index ${f.cashflow_volatility_index.toFixed(2)}`}
+          tone={f.cashflow_volatility_index > 0.6 ? 'warn' : 'ok'} />
+        <div className="card flex flex-col items-center justify-center px-2 py-2">
+          <div className="text-xs font-medium uppercase tracking-wide text-slate-500">PulseCredit Score</div>
+          <ScoreGauge score={a.scorecard.score} size={170} />
+        </div>
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-5">
+        <div className="space-y-5 lg:col-span-3">
+          {rejected ? <RejectionCard a={a} /> : <ApprovalCard a={a} sim={sim} />}
+
+          {!rejected && (
+            <Card title="Flex-EDI: pay as you earn" icon={<Gauge className="h-4 w-4 text-cyan" />}
+              right={<Badge tone="cyan">Live from /api/flex-edi/simulate</Badge>}>
+              <div className="flex items-center gap-4">
+                <span className="text-xs text-slate-500">5%</span>
+                <input type="range" min={5} max={15} step={0.5} value={flexPct}
+                  onChange={(e) => onSlide(Number(e.target.value))}
+                  className="h-2 flex-1 cursor-pointer accent-[#00BAF2]" aria-label="Flex-EDI revenue share percent" />
+                <span className="text-xs text-slate-500">15%</span>
+                <span className="num w-16 rounded-lg bg-navy px-2 py-1 text-center text-sm font-bold text-white">{flexPct}%</span>
+              </div>
+              <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
+                <Mini label="Est. daily deduction" value={inr(sim.avg_flex_deduction)} hint={`floor ₹${sim.inputs.floor} · cap ₹${sim.inputs.cap}`} />
+                <Mini label="Days to repay" value={`${sim.summary.flex_days_to_repay ?? '—'} days`} hint={`Fixed EDI: ${sim.summary.fixed_days_to_repay} days`} />
+                <Mini label="Bounces (30d)" value={`${sim.summary.flex_bounces} vs ${sim.summary.fixed_bounces}`} hint="Flex vs Fixed EDI" good={sim.summary.flex_bounces < sim.summary.fixed_bounces} />
+                <Mini label="Penalties saved" value={inr(sim.summary.penalties_saved_inr)} hint={`${sim.summary.fixed_bounces} × ₹236 dishonour`} good />
+              </div>
+              <p className="mt-3 text-xs text-slate-500">
+                On a slow day you pay less, and on a zero-sales day you pay nothing. The Fixed EDI of {inr(sim.fixed_edi)}/day would bounce whenever settlement is below it.
+              </p>
+            </Card>
+          )}
+
+          <Card title="Neutral multi-lender comparison" icon={<Building2 className="h-4 w-4 text-cyan" />}
+            right={<span className="text-[11px] text-slate-400">RBI DLD 2025 · sorted by APR · no paid ranking</span>}>
+            <div className="grid gap-3 md:grid-cols-3">
+              {a.offers.map((o) => <OfferCard key={o.lender_id} o={o} onView={() => setKfsLender(o.lender_id)} />)}
+            </div>
+          </Card>
+        </div>
+
+        <div className="space-y-5 lg:col-span-2">
+          {a.forecast.crunch_detected && !rejected && (
+            <div className="card border-warn/40 bg-amber-50/70 p-4">
+              <div className="flex items-start gap-3">
+                <TrendingDown className="mt-0.5 h-5 w-5 text-warn" />
+                <div>
+                  <div className="text-sm font-semibold text-amber-900">Working-capital alert</div>
+                  <div className="text-sm text-amber-800">{a.forecast.message}</div>
+                  <div className="mt-1 text-xs text-amber-700">Your pre-approved credit line covers this gap. Draw it 1 day before {a.forecast.crunch_start}.</div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <Card title={rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
+            {a.counterfactuals.length === 0 && <div className="text-sm text-slate-500">You are already at the best band for your current GMV.</div>}
+            <ol className="space-y-3">
+              {a.counterfactuals.map((c, i) => (
+                <li key={c.feature} className="flex gap-3">
+                  <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-navy text-xs font-bold text-white">{i + 1}</span>
+                  <div className="text-sm">
+                    <div className="text-slate-700">{c.action}</div>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      <Badge tone="cyan">+{c.score_delta} pts → {c.new_score}</Badge>
+                      {c.limit_delta_inr > 0 && <Badge tone="ok">+{inr(c.limit_delta_inr)} limit</Badge>}
+                      {c.apr_delta_pct < 0 && <Badge tone="ok">{c.apr_delta_pct.toFixed(1)}% APR</Badge>}
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </Card>
+
+          <Card title="Why this score" icon={<Sparkles className="h-4 w-4 text-cyan" />}
+            right={<span className="text-[11px] text-slate-400">Base {a.scorecard.base_score}</span>}>
+            <ul className="space-y-1.5 text-sm">
+              {a.scorecard.reason_codes.slice(0, 6).map((r) => (
+                <li key={r.feature} className="flex justify-between gap-3">
+                  <span className="text-slate-600">{r.label}</span>
+                  <span className={`num font-semibold ${r.points >= 0 ? 'text-ok' : 'text-bad'}`}>{r.points > 0 ? '+' : ''}{r.points}</span>
+                </li>
+              ))}
+            </ul>
+          </Card>
+        </div>
+      </div>
+
+      {kfsLender && (
+        <KfsModal merchantId={merchantId} lenderId={kfsLender} flexPct={flexPct}
+          onClose={() => setKfsLender(null)} onAccepted={onAccepted} />
+      )}
+    </div>
+  )
+}
+
+function Mini({ label, value, hint, good }: { label: string; value: string; hint?: string; good?: boolean }) {
+  return (
+    <div className="rounded-xl bg-canvas px-3 py-2.5">
+      <div className="text-[11px] font-medium uppercase text-slate-500">{label}</div>
+      <div className={`num text-lg font-bold ${good ? 'text-ok' : 'text-navy'}`}>{value}</div>
+      {hint && <div className="text-[11px] text-slate-400">{hint}</div>}
+    </div>
+  )
+}
+
+function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
+  const seasonal = a.decision === 'APPROVED_FLEX_EDI'
+  const eligible = a.offers.filter((o) => o.eligible)
+  const minApr = eligible.length ? Math.min(...eligible.map((o) => o.apr_pct)) : a.base_apr_pct
+  const maxLimit = eligible.length ? Math.max(...eligible.map((o) => o.principal)) : a.approved_limit
+  return (
+    <div className="card relative overflow-hidden bg-gradient-to-br from-navy to-[#0b4bb3] p-6 text-white">
+      <div className="absolute -right-10 -top-10 h-40 w-40 rounded-full bg-cyan/20 blur-2xl" />
+      <div className="flex items-center gap-2 text-sm font-semibold text-cyan">
+        <BadgeCheck className="h-5 w-5" /> {seasonal ? 'Approved with Dynamic Flex-EDI' : 'Pre-approved · 1-tap disbursal'}
+      </div>
+      <div className="num mt-2 text-4xl font-extrabold">{inr(a.approved_limit)}</div>
+      <div className="mt-1 text-sm text-white/75">
+        Working capital · from {minApr}% p.a. · 90 days · no collateral · no paperwork
+        {maxLimit > a.approved_limit && <> · up to {inr(maxLimit)} with a seasonal-friendly lender</>}
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2 text-xs">
+        <span className="chip bg-white/10 text-white"><Wallet className="h-3.5 w-3.5" /> Flex-EDI ≈ {inr(sim.avg_flex_deduction)}/day</span>
+        <span className="chip bg-white/10 text-white"><Repeat className="h-3.5 w-3.5" /> Auto-deducted from Soundbox settlement</span>
+        <span className="chip bg-white/10 text-white"><CalendarClock className="h-3.5 w-3.5" /> 3-day free cooling-off</span>
+      </div>
+      {seasonal && (
+        <div className="mt-4 rounded-xl bg-white/10 p-3 text-sm">
+          A fixed EDI would bounce <b className="text-amber-300">{sim.summary.fixed_bounces}×</b> in the last 30 days of your off-season sales.
+          With Flex-EDI that drops to <b className="text-emerald-300">{sim.summary.flex_bounces}</b>.
+        </div>
+      )}
+    </div>
+  )
+}
+
+function RejectionCard({ a }: { a: Analysis }) {
+  const r = a.rejection
+  return (
+    <div className="card border-bad/40 p-6">
+      <div className="flex items-center gap-2 text-sm font-semibold text-bad"><Ban className="h-5 w-5" /> {r?.title ?? 'Not eligible right now'}</div>
+      <p className="mt-2 text-sm text-slate-700">{r?.summary ?? `Your score ${a.scorecard.score} is below the 600 cut-off.`}</p>
+      {r && (
+        <ul className="mt-3 space-y-1.5">
+          {r.evidence.map((e) => (
+            <li key={e} className="flex gap-2 text-sm text-slate-600"><span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-bad" />{e}</li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-4 grid grid-cols-3 gap-3">
+        <Mini label="Fraud score" value={`${a.fraud.circular_fraud_score}/100`} />
+        <Mini label="Reciprocity" value={pct(a.fraud.reciprocity_ratio)} />
+        <Mini label="Closed loops" value={String(a.fraud.cycle_count)} />
+      </div>
+      {r && <p className="mt-4 text-xs text-slate-500">{r.appeal}</p>}
+    </div>
+  )
+}
+
+function OfferCard({ o, onView }: { o: Offer; onView: () => void }) {
+  return (
+    <div className={`flex flex-col rounded-xl border p-4 ${o.eligible ? 'border-slate-200 bg-white' : 'border-dashed border-slate-200 bg-slate-50 opacity-75'}`}>
+      <div className="text-sm font-bold text-navy">{o.lender_name}</div>
+      <div className="mt-0.5 text-[11px] font-semibold text-cyan">{o.highlight}</div>
+      {o.eligible ? (
+        <>
+          <div className="num mt-3 text-2xl font-extrabold text-navy">{inr(o.principal)}</div>
+          <dl className="mt-2 space-y-1 text-xs text-slate-600">
+            <Row k="Interest rate" v={`${o.apr_pct}% p.a.`} />
+            <Row k="Processing fee" v={`${inr(o.processing_fee_inr)} (${o.processing_fee_pct}%+GST)`} />
+            <Row k="Interest (90d)" v={inr(o.total_interest_inr)} />
+            <Row k="Disbursal" v={o.disbursal_tat} />
+          </dl>
+          <button onClick={onView} className="mt-4 rounded-lg bg-navy py-2 text-sm font-semibold text-white hover:bg-navy-2">View KFS & Accept</button>
+        </>
+      ) : (
+        <div className="mt-3 text-xs text-slate-500">Not eligible: {o.ineligible_reason}</div>
+      )}
+    </div>
+  )
+}
+
+const Row = ({ k, v }: { k: string; v: string }) => (
+  <div className="flex justify-between gap-2"><dt>{k}</dt><dd className="num font-medium text-slate-800">{v}</dd></div>
+)
