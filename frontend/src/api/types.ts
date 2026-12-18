@@ -153,7 +153,19 @@ export interface CostComparison {
   fixed: CostSide & { repaid_in_horizon: boolean }
   flex: CostSide & { hits_max_tenure: boolean }
   flex_saves_inr: number
+  interest_difference_inr: number
+  bounce_charges_avoided_inr: number
+  sensitivity_bank_buffer: { buffer_inr: number; fixed_bounces: number; fixed_days_to_repay: number; fixed_total: number; flex_saves_inr: number; text: string }
+  headline: string
 }
+
+export interface Scenario { scenario: string; days: number; interest_inr: number; total_inr: number; apr_all_in_pct?: number }
+export interface ScheduleWeek { week: number; days: string; expected_deduction_inr: number; balance_after_inr: number; note?: string }
+export interface FlexRisk {
+  out_of_sample: { train_days: string; test_days: string; flex_pct: number; predicted_days: number; realised_days: number; error_days: number; realised_hits_max: boolean } | null
+  expected_loss: { paths: number; block_days: number; p_residual_at_max: number; mean_residual_inr: number; lgd_assumed: number; expected_loss_inr: number; expected_loss_pct_of_principal: number }
+}
+export interface DataHygiene { txns_in: number; duplicates_removed: number; dedupe_key: string | null; refunds_netted_inr: number; outage_days_excluded: number; history_days: number; thin_history: boolean }
 
 export interface MaxTenure {
   max_days: number
@@ -190,6 +202,11 @@ export interface FlexSim {
   backtest: { window_days: number; label: string; fixed_model_note: string }
   daily: FlexDay[]
   trust_charter: CharterItem[]
+  calibration: { flex_pct: number; rule: string; haircut: number; stressed_days: number; stressed_hits_max: boolean; thin_history: boolean }
+  risk: FlexRisk
+  scenarios: Scenario[]
+  schedule: ScheduleWeek[]
+  data_hygiene: DataHygiene
   hypothetical: boolean
   summary: {
     fixed_bounces: number
@@ -209,6 +226,7 @@ export interface FlexSim {
     flex_stress_days: number
     stress_days_avoided: number
     stress_days_avoided_pct: number
+    stress_need_inr: number
     stress_day_definition: string
   }
 }
@@ -258,10 +276,13 @@ export interface Kfs {
     total_interest_inr: number
     total_amount_payable_inr: number
     cost_vs_fixed_edi: CostComparison
+    scenarios: Scenario[]
+    scenario_note: string
     net_disbursed_inr: number
   }
   repayment: {
-    mode: string; flex_edi_pct: number; daily_floor_inr: number; daily_cap_inr: number; no_sales_day: string
+    mode: string; flex_edi_pct: number; carry_trigger_inr: number; daily_cap_inr: number; no_sales_day: string
+    carry_forward_clause: string; settlement_basis: string; backup_mandate: string
     max_share_of_daily_sales_pct: number; slow_day_rule: string; avg_daily_deduction_inr: number
     fixed_edi_equivalent_inr: number; prepayment: string
   }
@@ -274,6 +295,7 @@ export interface Kfs {
     escalation: string
   }
   trust_charter: CharterItem[]
+  repayment_schedule_annex: { basis: string; weeks: ScheduleWeek[] }
   data_privacy: string
   first_due_date: string
 }
@@ -435,4 +457,13 @@ export interface AuditResponse {
   chain: { valid: boolean; broken_at_id: number | null; rows: number; head_hash?: string }
   logs: AuditRow[]
   consents: { id: number; subject_id: string; purpose_code: string; status: string; consent_hash: string; created_at: string; expires_at: string | null }[]
+}
+
+export interface CollectionsRun {
+  merchant_id: string; flex_pct: number; batches: number
+  ledger: { inserted: number; duplicates_ignored: number }
+  rows: { collection_id: string; batch_date: string; sales_dates: string; net_settlement_inr: number; deduction_inr: number; carried_forward_inr: number; outstanding_inr: number }[]
+  events: { type: string; batch_date: string; text: string }[]
+  diversion_alerts: { type: string; as_of: string; last_7d_inr: number; baseline_7d_inr: number; drop_pct: number; active_days_of_7: number; action: string }[]
+  diversion_alert_days: number; outstanding_inr: number; data_hygiene: DataHygiene; modelled: string
 }

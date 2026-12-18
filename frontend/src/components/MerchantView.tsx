@@ -35,6 +35,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
     }, 180)
   }
   const vs = sim.vs_fixed
+  const pricedLender = a.offers.find((o) => o.eligible && o.apr_pct === sim.inputs.apr_pct && o.principal === sim.inputs.principal)?.lender_name
 
   return (
     <div className="space-y-5">
@@ -85,7 +86,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
               )}
               <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
                 <Mini label="Avg daily deduction" value={inr(sim.avg_flex_deduction, 2)}
-                  hint={`vs Fixed EDI ${inr(sim.fixed_edi, 2)} · cap ₹${sim.inputs.cap}`} good={vs.flex_avg_le_edi} />
+                  hint={`vs Fixed EDI ${inr(sim.fixed_edi, 2)} · cap ₹${sim.inputs.cap} · carry trigger ₹${sim.inputs.floor}`} good={vs.flex_avg_le_edi} />
                 <Mini label="Expected tenure" value={sim.hits_max_tenure ? `${sim.tenure.max_days}+${sim.max_tenure.conversion_days} days` : `${sim.tenure.expected_days} days`}
                   hint={`max ${sim.tenure.max_days} · interest ${inr(sim.tenure.expected_interest_inr, 2)}`} warn={sim.hits_max_tenure} />
                 <Mini label="Bounces (last 30d)" value={`${sim.summary.flex_bounces} vs ${sim.summary.fixed_bounces}`} hint="Flex vs Fixed EDI" good={sim.summary.flex_bounces < sim.summary.fixed_bounces} />
@@ -99,7 +100,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
               <CostCompare c={sim.cost_comparison} />
               <p className="mt-3 text-xs text-slate-500">
                 {sim.tenure.note} Recommended for you: {sim.default_flex_pct}% (the largest share that keeps your average
-                daily deduction at or below the fixed EDI). Priced on {inr(sim.inputs.principal)} at the underwriting rate of {sim.inputs.apr_pct}% p.a.;
+                daily deduction at or below the fixed EDI). Priced on {inr(sim.inputs.principal)} at {sim.inputs.apr_pct}% p.a.{pricedLender ? ` (${pricedLender})` : ' (underwriting rate)'};
                 each lender's exact figures are in its KFS.
               </p>
               <div className="mt-4 border-t border-slate-100 pt-3">
@@ -197,6 +198,7 @@ function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
   const seasonal = a.decision === 'APPROVED_FLEX_EDI'
   const eligible = a.offers.filter((o) => o.eligible)
   const minApr = eligible.length ? Math.min(...eligible.map((o) => o.apr_pct)) : a.base_apr_pct
+  const cheapest = eligible.find((o) => o.apr_pct === minApr)
   const maxLimit = eligible.length ? Math.max(...eligible.map((o) => o.principal)) : a.approved_limit
   return (
     <div className="card relative overflow-hidden bg-gradient-to-br from-navy to-[#0b4bb3] p-6 text-white">
@@ -206,7 +208,7 @@ function ApprovalCard({ a, sim }: { a: Analysis; sim: FlexSim }) {
       </div>
       <div className="num mt-2 text-4xl font-extrabold">{inr(a.approved_limit)}</div>
       <div className="mt-1 text-sm text-white/75">
-        Working capital · from {minApr}% p.a. · {sim.tenure.expected_days}-day expected tenure · no collateral · no paperwork
+        Working capital · from {minApr}% p.a.{cheapest ? ` (${cheapest.lender_name}, ${cheapest.tenure_days}-day expected tenure)` : ''} · no collateral · no paperwork
         {maxLimit > a.approved_limit && <> · up to {inr(maxLimit)} with a seasonal-friendly lender</>}
       </div>
       <div className="mt-4 flex flex-wrap gap-2 text-xs">

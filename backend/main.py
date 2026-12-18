@@ -4,7 +4,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from datetime import timedelta
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -13,11 +15,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import checkout_engine
+import collections_engine
 import database as db
 import flex_edi_engine
 import kfs_engine
 import unit_economics
-from data_generator import PERSONAS, daily_settlements
+from data_generator import DAYS, PERSONAS, START_DATE, daily_settlements, get_transactions
 from feature_engine import compute_features, forecast_14d
 from fraud_graph import analyze_fraud
 from scorecard_ml import apr_for, counterfactuals, decide, get_scorecard
@@ -124,12 +127,24 @@ def _underwrite(mid: str) -> dict:
     return underwrite_profile(compute_features(mid), analyze_fraud(mid))
 
 
+@lru_cache(maxsize=8)
+def _history(mid: str) -> tuple[list[tuple], dict]:
+    """Cleaned daily settlement series (dedupe, refund netting, outage days dropped) used by every replay."""
+    days = [START_DATE + timedelta(days=i) for i in range(DAYS)]
+    return collections_engine.clean_daily(get_transactions(mid), PERSONAS[mid]["upi"], days)
+
+
+def _settlements(mid: str) -> list[float]:
+    return [a for _, a in _history(mid)[0]]
+
+
 def _flex(mid: str, uw: dict, flex_pct: Optional[float] = None, principal: Optional[float] = None, apr: Optional[float] = None,
           tenure: int = 90, floor: float = 150, cap: float = 2000) -> dict:
     p = principal or (uw["limit"] if uw["limit"] > 0 else 50000)
     rate = apr or uw["apr"] or apr_for(uw["score"]["score"])
     rate = min(max(rate, APR_MIN), APR_MAX)  # a declined merchant's illustrative APR stays inside the product's bounds
-    sim = flex_edi_engine.simulate(list(daily_settlements(mid).values), p, rate, tenure, flex_pct, floor, cap)
+    sim = flex_edi_engine.simulate(_settlements(mid), p, rate, tenure, flex_pct, floor, cap)
+    sim["data_hygiene"] = _history(mid)[1]
     sim["hypothetical"] = uw["limit"] == 0 and principal is None
     return sim
 
@@ -212,7 +227,7 @@ def flex_simulate(body: FlexSimRequest):
 
 def _plan_fn(mid: str):
     """Offer cards price each lender's loan with the same engine plan (calibrated default %) the KFS uses."""
-    s = list(daily_settlements(mid).values)
+    s = _settlements(mid)
     return lambda p, apr: flex_edi_engine.plan(s, p, apr, flex_edi_engine.calibrate_flex_pct(s, p, apr))
 
 
@@ -224,9 +239,34 @@ def _kfs_for(merchant_id: str, lender_id: str, flex_pct: Optional[float], decisi
     if not offer["eligible"]:
         raise HTTPException(status_code=409, detail=f"Not eligible with this lender: {offer['ineligible_reason']}")
     persona = {**PERSONAS[merchant_id], "upi_masked": mask_upi(PERSONAS[merchant_id]["upi"])}
-    sim = flex_edi_engine.simulate(list(daily_settlements(merchant_id).values), offer["principal"], offer["apr_pct"],
+    sim = flex_edi_engine.simulate(_settlements(merchant_id), offer["principal"], offer["apr_pct"],
                                    flex_edi_engine.TARGET_TENURE_DAYS, flex_pct)
     return kfs_engine.build_kfs(persona, offer, sim, decision_id)
+
+
+class CollectionsRun(Strict):
+    merchant_id: MerchantId
+    flex_pct: Optional[float] = Field(None, ge=5, le=15)
+
+
+@app.post("/api/flex-edi/collections/run")
+def flex_collections_run(body: CollectionsRun, role: str = Depends(require_role("RISK_OFFICER"))):
+    """Modelled collections over the last 30 days: T+1 payout batches, refund-netted, written to an idempotent ledger
+    (re-running inserts nothing), plus backup-mandate and sales-diversion alerts."""
+    require_consent(body.merchant_id)
+    uw = _underwrite(body.merchant_id)
+    sim = _flex(body.merchant_id, uw, body.flex_pct)
+    daily, hygiene = _history(body.merchant_id)
+    batches = collections_engine.t1_batches(daily[-flex_edi_engine.BACKTEST_DAYS:])
+    res = collections_engine.run_collections(body.merchant_id, batches, sim["total_repayable"], sim["inputs"]["flex_pct"],
+                                             sim["inputs"]["floor"], sim["inputs"]["cap"])
+    ledger = db.record_collections(res["rows"])
+    # demo telemetry: no Soundbox heartbeat feed exists, so every non-outage day counts as an active day
+    alerts = collections_engine.diversion_alerts(daily, {d for d, _ in daily})
+    return {"merchant_id": body.merchant_id, "flex_pct": sim["inputs"]["flex_pct"], "batches": len(batches),
+            "ledger": ledger, "rows": res["rows"], "events": res["events"], "diversion_alerts": alerts[:5],
+            "diversion_alert_days": len(alerts), "outstanding_inr": res["outstanding_inr"], "data_hygiene": hygiene,
+            "modelled": "Rules run on the real transaction stream; escrow split, UPI-Autopay mandate and PA reconciliation are not integrated."}
 
 
 @app.get("/api/kfs/{merchant_id}/{lender_id}")

@@ -5,7 +5,7 @@ import {
 } from 'recharts'
 import { AlertOctagon, BarChart3, Database, GitFork, Link2, ShieldAlert, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
 import { api, ApiError, inr, inrShort, pct } from '../api/client'
-import type { Analysis, AuditResponse, FraudGraph, MerchantId, Role } from '../api/types'
+import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, MerchantId, Role } from '../api/types'
 import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
 import FraudGraphCanvas from './FraudGraphCanvas'
 import { CostCompare, MaxTenureWarning } from './FlexParts'
@@ -177,7 +177,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
 
         <Card title="Fixed EDI vs AI Flex-EDI: back-test" icon={<Waves className="h-4 w-4 text-cyan" />}
           right={<span title={flex.summary.stress_day_definition}>
-            <Badge tone="ok">{inr(flex.summary.penalties_saved_inr)} bounce charges avoided · {flex.summary.stress_days_avoided} liquidity-stress days avoided ⓘ</Badge>
+            <Badge tone="ok">{inr(flex.summary.penalties_saved_inr)} bounce charges avoided · stress days {flex.summary.fixed_stress_days} → {flex.summary.flex_stress_days} ⓘ</Badge>
           </span>}>
           <div data-testid="backtest-label" className="mb-1 text-xs font-medium text-slate-600">{flex.backtest.label}</div>
           <ResponsiveContainer width="100%" height={300}>
@@ -208,6 +208,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
           <div className="mt-2 text-[11px] text-slate-400">
             {flex.summary.stress_day_definition} {flex.backtest.fixed_model_note} Flex {flex.inputs.flex_pct}% · {inr(flex.inputs.principal)} at {flex.inputs.apr_pct}% p.a.
           </div>
+          <FlexRiskPanel a={a} merchantId={merchantId} isRisk={isRisk} />
           {flex.hypothetical && <div className="mt-2 text-xs text-slate-500">Hypothetical ₹50,000 loan for illustration only (APR clamped to the 36% product maximum); the merchant is not eligible.</div>}
         </Card>
       </div>
@@ -267,6 +268,52 @@ function Metric({ k, v, bad, title }: { k: string; v: string; bad?: boolean; tit
     <div className="rounded-lg bg-canvas px-3 py-2" title={title}>
       <div className="text-[10px] font-semibold uppercase text-slate-500">{k}</div>
       <div className={`num text-sm font-bold ${bad ? 'text-bad' : 'text-navy'}`}>{v}</div>
+    </div>
+  )
+}
+
+function FlexRiskPanel({ a, merchantId, isRisk }: { a: Analysis; merchantId: MerchantId; isRisk: boolean }) {
+  const f = a.flex_edi
+  const o = f.risk.out_of_sample
+  const el = f.risk.expected_loss
+  const h = f.data_hygiene
+  const [run, setRun] = useState<CollectionsRun | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  useEffect(() => { setRun(null); setErr(null) }, [merchantId])
+  const go = () => api.flexCollections(merchantId).then(setRun).catch((e) => setErr(e instanceof ApiError ? `${e.status}: ${e.message}` : String(e)))
+  return (
+    <div data-testid="flex-risk" className="mt-3 rounded-xl border border-slate-200 p-3 text-xs">
+      <div className="mb-1.5 font-semibold text-navy">Risk view: calibration, out-of-sample, expected loss</div>
+      <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+        <Metric k={`Stress guard (sales ×${f.calibration.haircut})`} v={`${f.calibration.stressed_days} days${f.calibration.stressed_hits_max ? ' · hits max' : ''}`} />
+        <Metric k={o ? `Out-of-sample (${o.train_days} → ${o.test_days})` : 'Out-of-sample'} v={o ? `${o.predicted_days} → ${o.realised_days} days` : 'history < 75 days'} bad={!!o?.realised_hits_max} />
+        <Metric k="P(balance left at day 180)" v={`${(el.p_residual_at_max * 100).toFixed(1)}%`} bad={el.p_residual_at_max > 0.05} />
+        <Metric k={`Expected loss (LGD ${el.lgd_assumed * 100}%)`} v={`${inr(el.expected_loss_inr)} · ${el.expected_loss_pct_of_principal}%`} />
+      </div>
+      {o?.realised_hits_max && (
+        <div className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-amber-900">
+          Calibrated on days 1–60 ({o.flex_pct}%), the loan would NOT repay on the unseen days 61–90 within the max: seasonal risk the stress guard (sales −20%) is there to catch.
+        </div>
+      )}
+      <div className="mt-1.5 text-[11px] text-slate-500">
+        Expected loss: {el.paths} seeded {el.block_days}-day block-bootstrap paths of this merchant's history. Data hygiene before replay: {h.history_days} days used,
+        {' '}{h.duplicates_removed} duplicates removed{h.dedupe_key ? '' : ' (no UTR ids in this feed: dedupe skipped)'}, {inr(h.refunds_netted_inr)} refunds netted, {h.outage_days_excluded} outage days excluded{h.thin_history ? ', thin history (30% haircut)' : ''}.
+      </div>
+      <div className="mt-2 flex items-center gap-2">
+        <button onClick={go} disabled={!isRisk} className="rounded-lg bg-navy px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40">
+          Run modelled T+1 collections (last 30 days)
+        </button>
+        {!isRisk && <span className="text-slate-400">RISK_OFFICER only</span>}
+        {err && <span className="text-bad">{err}</span>}
+      </div>
+      {run && (
+        <div data-testid="collections-result" className="mt-2 text-slate-600">
+          {run.batches} payout batches · ledger: {run.ledger.inserted} new, {run.ledger.duplicates_ignored} duplicates ignored (idempotent merchant+date key) ·
+          {' '}{run.events.length} backup-mandate trigger(s) · {run.diversion_alert_days} sales-diversion alert day(s) · outstanding {inr(run.outstanding_inr, 2)}
+          {run.diversion_alerts[0] && <div className="text-amber-800">Diversion: as of {run.diversion_alerts[0].as_of}, sales −{run.diversion_alerts[0].drop_pct}% vs baseline while active.</div>}
+          <div className="text-[11px] text-slate-400">{run.modelled}</div>
+        </div>
+      )}
     </div>
   )
 }

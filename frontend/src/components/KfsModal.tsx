@@ -3,7 +3,7 @@ import { CheckCircle2, Download, FileText, Printer, X } from 'lucide-react'
 import { api, ApiError, inr } from '../api/client'
 import type { Kfs, KfsAcceptResult, LenderId, MerchantId } from '../api/types'
 import { Spinner } from './ui'
-import { CostCompare, TrustCharter } from './FlexParts'
+import { CostCompare, ScenarioTable, TrustCharter } from './FlexParts'
 
 export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAccepted }: {
   merchantId: MerchantId; lenderId: LenderId; flexPct: number; onClose: () => void; onAccepted: () => void
@@ -98,7 +98,10 @@ export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAcc
               <Grid rows={[
                 ['Mode', kfs.repayment.mode],
                 ['Revenue share', `${kfs.repayment.flex_edi_pct}% of daily settlement`],
-                ['Daily floor / cap', `${inr(kfs.repayment.daily_floor_inr)} / ${inr(kfs.repayment.daily_cap_inr)}`],
+                ['Carry trigger / daily cap', `${inr(kfs.repayment.carry_trigger_inr)} / ${inr(kfs.repayment.daily_cap_inr)}`],
+                ['Carry-forward formula', kfs.repayment.carry_forward_clause],
+                ['Settlement basis', kfs.repayment.settlement_basis],
+                ['Backup mandate', kfs.repayment.backup_mandate],
                 ['Zero-sales day', kfs.repayment.no_sales_day],
                 ['Slow day (below floor)', kfs.repayment.slow_day_rule],
                 ['Max share of a day\'s sales', `${kfs.repayment.max_share_of_daily_sales_pct}%`],
@@ -108,6 +111,22 @@ export default function KfsModal({ merchantId, lenderId, flexPct, onClose, onAcc
             </Section>
             <Section title="B2. Total cost: Fixed EDI vs Flex-EDI (same lender, same principal and rate)">
               <CostCompare c={kfs.loan.cost_vs_fixed_edi} compact />
+            </Section>
+            <Section title="B2a. Cost scenarios (your cost depends on future sales)">
+              <ScenarioTable rows={kfs.loan.scenarios} />
+              <div className="mt-1 text-[11px] text-slate-500">{kfs.loan.scenario_note}</div>
+            </Section>
+            <Section title="Annex: indicative repayment schedule (weekly)">
+              <div className="mb-1 text-[11px] text-slate-500">{kfs.repayment_schedule_annex.basis}</div>
+              <div className="max-h-48 overflow-y-auto">
+                <table data-testid="schedule" className="w-full text-left text-xs">
+                  <thead className="text-[11px] uppercase text-slate-500"><tr><th>Week</th><th>Days</th><th>Expected deduction</th><th>Balance after</th></tr></thead>
+                  <tbody>{kfs.repayment_schedule_annex.weeks.map((w) => (
+                    <tr key={w.week} className="border-t border-slate-100"><td>{w.week}</td><td>{w.days}</td>
+                      <td className="num">{inr(w.expected_deduction_inr, 2)}{w.note ? ` (${w.note})` : ''}</td><td className="num">{inr(w.balance_after_inr, 2)}</td></tr>))}
+                  </tbody>
+                </table>
+              </div>
             </Section>
             <Section title="B3. Trust Charter (binding terms of this loan)">
               <TrustCharter items={kfs.trust_charter} title="Flex-EDI Trust Charter" />

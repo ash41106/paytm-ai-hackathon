@@ -89,8 +89,8 @@
 ## 4. Verified demo numbers (re-check these if you change the generators or the model)
 | Persona | Score | Decision | Key numbers |
 |---|---|---|---|
-| kirana_ramesh | 779 (PD 0.6%) | AUTO_APPROVED | ₹60,000 limit (750+ band, 38% of GMV, rounded down); default Flex 12.5% → expected 92 days, avg ₹689.72/day ≤ fixed EDI ₹704.21; total cost Flex ₹63,454.16 vs Fixed ₹63,851.07 (incl. 2 expected bounces); 5% hits the 180-day max (priced conversion), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
-| electronics_priya | 668 (PD 4.0%) | APPROVED_FLEX_EDI | ₹65,000 (640+ band, 24%); default Flex 8.5% → expected 96 days, avg ₹725.66/day ≤ EDI ₹770.80; Fixed **7** bounces vs Flex **0** (last 30d); liquidity-stress days 10 vs 0; total cost Flex ₹69,663.76 vs Fixed ₹71,968.27 (11 expected bounces, 101 days) |
+| kirana_ramesh | 779 (PD 0.6%) | AUTO_APPROVED | ₹60,000 limit (750+ band, 38% of GMV, rounded down); default Flex 12.5% → expected 92 days, avg ₹689.72/day ≤ fixed EDI ₹704.21; total cost Flex ₹63,454.16 vs Fixed ₹63,926.16 (same interest, 92 days; 2 expected bounces = ₹472); stress days (fair, same test) 9 vs 8; 5% hits the 180-day max (priced conversion), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
+| electronics_priya | 668 (PD 4.0%) | APPROVED_FLEX_EDI | ₹65,000 (640+ band, 24%); default Flex 8.5% → expected 96 days, avg ₹725.66/day ≤ EDI ₹770.80; Fixed **7** bounces vs Flex **0** (last 30d); repayment-induced stress days 3 vs 0; total cost Flex ₹69,663.76 vs Fixed ₹72,502.66 (Flex interest ₹242.90 less; ₹2,596 bounce charges avoided assuming no bank buffer; with a 1-EDI buffer Fixed has 0 bounces and Flex costs ₹291 more); out-of-sample (calibrate on days 1–60 → 7.5%) does NOT repay on days 61–90 (seasonal risk) |
 | fraud_vikram | 303 (PD 96%) | REJECTED_FRAUD (graph flag AND score < 600 cut-off) | fraud 85/100, 36 loops, reciprocity 58%; no score tips, only the 90-day re-review path |
 | consumer_arjun | n/a | APPROVED (each of the 3 bills, from a fresh line) | balance ₹4,800 (persona data), line ₹27,500, disposable ₹20,503/mo, 9/9 bills on time. Electricity ₹12,000: ₹4,000 today + 2 × ₹4,060 → ₹120 fee · all-in APR ≈19.5% (XIRR; exact value depends on today vs next salary date). Flight ₹15,500 → ₹11,200 credit, ₹168 fee; Hospital ₹20,000 → ₹15,700 credit, ₹235.50 fee. Day-0 always leaves a reserve of min(₹500, 20% of balance). Outstanding principal amortises by the dated schedule. After accepting Electricity (balance ₹800), Flight is DECLINED on FOIR (~56%) with a longer-split counter-offer; the line then blocks the Hospital bill (exposure cap). ₹1,850 bill → NOT_NEEDED. ~2–5 ms server latency (profile rebuilt per call) |
 | economics (defaults) | n/a | n/a | ≈ ₹98.6 Cr annual net revenue |
@@ -118,6 +118,23 @@
 
 ---
 
+## 8. Production roadmap (Flex-EDI collections: what is modelled vs still to build)
+Modelled in code (`collections_engine.py`, `POST /api/flex-edi/collections/run`, RISK_OFFICER):
+- Data hygiene before every replay: dedupe on UTR `txn_id` (skipped when the feed has no ids), refund/chargeback/reversal netting (a negative day carries forward), outage days dropped rather than counted as zero sales, a thin-history (< 60 days) heavier haircut.
+- T+1 payout batches (Sunday/holiday sales roll into the next business-day batch); deduction per batch.
+- An idempotent collection ledger: SQLite `flex_collections`, UNIQUE(merchant_id, batch_date); a retry inserts nothing.
+- A backup UPI-Autopay trigger after 7 batches in a row with ₹0 collected; a sales-diversion alert (7-day sales < 50% of the prior 28-day weekly median while active ≥ 6/7 days).
+- Calibration stress guard (sales −20%), an out-of-sample check (1–60 → 61–90), and a bootstrap expected loss of the 180-day residual (LGD 65% assumed).
+Still roadmap (not integrated):
+- An escrow/split arrangement on the lender's (RE) settlement account with Paytm PA, and a collections waterfall. Repayment must flow to the RE, never to an LSP pool.
+- Real UPI-Autopay/NACH mandate registration and presentation; the PA reconciliation file (split ids, partial/failed splits, retries).
+- A real Soundbox heartbeat/app-activity feed for the diversion alert (the demo treats every non-outage day as active), and new-VPA-on-device detection.
+- A bank-holiday calendar, and instant-settlement batches.
+- Cohort-level out-of-sample back-tests, and pricing sign-off: cost of funds, the ₹2,000 cap and the LGD are stated assumptions.
+- Modelling bounces of the conversion-phase EDI.
+
+---
+
 ## 7. Log
 | Date | Who | What was done | Blockers / notes |
 |---|---|---|---|
@@ -125,3 +142,4 @@
 | 2026-12-18 | Claude | Built all phases 1–7. Calibrated the scorecard (PDO 22.5, base 660), fixed a persona race in the frontend (stale-response guard), RBAC panels locked for MERCHANT, verified via smoke test + headless E2E | none |
 | 2026-12-18 | Claude (F2 dev) | F2 round 2: XIRR APR, NOT_NEEDED, shortfall-only financing, consumer_loans exposure ledger, accept + KFS sheet, pre-approved auto-offer, decline reasons + counter-offers, bill due dates; 27 tests in `backend/tests/test_checkout.py` | see `qa/f2-checkout/dev_log.md` |
 | 2026-12-18 | Claude (F3 dev) | F3 round 2: one source of truth for Flex total (sim/KFS/offers), max-tenure conversion, slow-day carry-forward, cap ≥ floor 422, calibration avg ≤ EDI, same-basis days-to-repay, Trust Charter (API + Merchant tab + KFS), cost comparison; 46 tests in `test_flex_edi.py` | see `qa/f3-flex-edi/dev_log.md` |
+| 2026-12-18 | Claude (F3 dev) | F3 round 3: fair stress metric, cost split + bank-buffer sensitivity, KFS scenarios/carry clause/schedule annex, stress-guard calibration, OOS + expected loss, collections layer (hygiene, T+1, idempotent ledger, backup mandate, diversion); 139 tests | see `qa/f3-flex-edi/dev_log.md` |

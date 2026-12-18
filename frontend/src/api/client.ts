@@ -1,6 +1,6 @@
 import type {
   Analysis, AuditResponse, CheckoutAcceptResult, CheckoutCategory, CheckoutPreapproved, CheckoutResult, ConsentStatus, Economics, EconomicsInput,
-  FlexSim, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
+  CollectionsRun, FlexSim, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
 } from './types'
 
 /** Error with the HTTP status, so views can show a 403 (RBAC / consent) differently from a crash. */
@@ -47,6 +47,8 @@ export const api = {
   analyze: (id: MerchantId) => request<Analysis>('GET', `/api/merchant/${id}/analyze`),
   flexSim: (merchant_id: MerchantId, flex_pct: number, principal?: number) =>
     request<FlexSim>('POST', '/api/flex-edi/simulate', { merchant_id, flex_pct, ...(principal ? { principal } : {}) }),
+  flexCollections: (merchant_id: MerchantId) =>
+    request<CollectionsRun>('POST', '/api/flex-edi/collections/run', { merchant_id }),
   kfs: (id: MerchantId, lender: LenderId, flex_pct: number) =>
     request<Kfs>('GET', `/api/kfs/${id}/${lender}?flex_pct=${flex_pct}`),
   acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number, cooling_off_acknowledged: boolean) =>

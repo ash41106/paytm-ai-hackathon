@@ -12,6 +12,8 @@ Flex deduction rule (per day, from the Soundbox settlement, never from the bank 
 """
 from __future__ import annotations
 
+import math
+import random
 from typing import Any
 
 BOUNCE_FEE = 200.0
@@ -25,7 +27,11 @@ CONVERT_DAYS = 30
 FIXED_MAX_DAYS = 365      # replay horizon for the Fixed EDI (bounced instalments push the end date out)
 FLEX_MIN, FLEX_MAX, FLEX_STEP = 5.0, 15.0, 0.5
 CATCHUP_MULT = 1.25       # catch-up of a carried-forward shortfall may lift a day to at most 1.25 x flex% of sales
-STRESS_SHARE = 0.30       # liquidity-stress day: a bounce, or repayment + charges > 30% of the day's sales
+STRESS_NEED_SHARE = 0.85  # a day's working-capital need = 85% of the merchant's own median daily settlement
+STRESS_HAIRCUT = 0.80     # calibration guard: the default % must also repay within the max on sales 20% lower
+MIN_HISTORY_DAYS = 60     # below this the history is "thin": a heavier 0.70 haircut is used for the guard
+THIN_HAIRCUT = 0.70
+EL_PATHS, EL_BLOCK, EL_SEED, EL_LGD = 200, 7, 7, 0.65  # bootstrap paths, block length, seed, loss given default
 BACKTEST_DAYS = 30
 DEFAULT_FLOOR, DEFAULT_CAP = 150.0, 2000.0
 
@@ -36,7 +42,9 @@ def total_repayable(principal: float, apr_pct: float, tenure_days: int) -> float
 
 
 def max_share_pct(flex_pct: float) -> float:
-    return round(flex_pct * CATCHUP_MULT, 3)
+    """The promised (and enforced) ceiling on any day's deduction as a % of that day's sales: 1.25 x flex%,
+    rounded DOWN to 1 decimal so the promise is a clean number the engine can never exceed."""
+    return math.floor(flex_pct * CATCHUP_MULT * 10 + 1e-9) / 10
 
 
 def flex_step(cash: float, flex_pct: float, floor: float, cap: float, carry: float) -> tuple[float, float, float]:
@@ -47,17 +55,18 @@ def flex_step(cash: float, flex_pct: float, floor: float, cap: float, carry: flo
     short = max(0.0, min(floor, cap) - base)
     if short > 0:
         return base, short, carry + short
-    ceiling = min(cap, cash * flex_pct * CATCHUP_MULT / 100)
+    ceiling = min(cap, cash * max_share_pct(flex_pct) / 100)
     catch = min(carry, max(0.0, ceiling - base))
     return base + catch, 0.0, carry - catch
 
 
 def _replay_flex(hist: list[float], total: float, flex_pct: float, floor: float, cap: float,
-                 max_days: int = MAX_TENURE_DAYS) -> dict[str, Any]:
+                 max_days: int = MAX_TENURE_DAYS, record: bool = False) -> dict[str, Any]:
     """Replay the history (cycled) from day 1 until `total` is repaid or `max_days` is reached."""
     out, carry, t = total, 0.0, 0
     zero_days = zero_paid = 0.0
     max_ded = max_share = carried = 0.0
+    deds: list[float] = []
     while out > 0.005 and t < max_days:
         cash = hist[t % len(hist)]
         ded, short, carry = flex_step(cash, flex_pct, floor, cap, carry)
@@ -70,11 +79,13 @@ def _replay_flex(hist: list[float], total: float, flex_pct: float, floor: float,
         else:
             max_share = max(max_share, ded / cash * 100)
         max_ded = max(max_ded, ded)
+        if record:
+            deds.append(ded)
         t += 1
     return {"days": t, "residual": round(max(out, 0.0), 2), "zero_sales_days": int(zero_days),
             "deducted_on_zero_days": round(zero_paid, 2), "max_deduction": round(max_ded, 2),
             "max_share_pct": round(max_share, 2), "carried_forward_total": round(carried, 2),
-            "carry_left": round(carry, 2)}
+            "carry_left": round(carry, 2), "deductions": deds}
 
 
 def plan(settlements: list[float], principal: float, apr_pct: float, flex_pct: float,
@@ -118,20 +129,31 @@ def _grid() -> list[float]:
     return [FLEX_MIN + i * FLEX_STEP for i in range(n + 1)]
 
 
+def haircut_history(settlements: list[float]) -> tuple[list[float], float]:
+    h = [float(c) for c in settlements]
+    cut = THIN_HAIRCUT if len(h) < MIN_HISTORY_DAYS else STRESS_HAIRCUT
+    return [c * cut for c in h], cut
+
+
 def calibrate(settlements: list[float], principal: float, apr_pct: float,
               floor: float = DEFAULT_FLOOR, cap: float = DEFAULT_CAP) -> dict[str, Any]:
-    """Default Flex %: the LARGEST % whose expected tenure is still >= the stated tenure (and within the max).
-    Since total_repayable(d)/d falls as d grows, that guarantees the average daily deduction is <= the fixed EDI,
-    while finishing as close to the stated tenure as the 0.5% grid allows. If even 5% repays faster than the stated
-    tenure (a very high-sales merchant), 5% is used and the higher per-day average is disclosed."""
+    """Default Flex %: the LARGEST % whose expected tenure is still >= the stated tenure (so the average daily
+    deduction is <= the fixed EDI, since total_repayable(d)/d falls as d grows) AND which still repays inside the
+    180-day max on a stressed history (sales cut 20%, or 30% if the history is under 60 days).
+    If no % meets both, the smallest % that survives the stress is used and the higher per-day average is disclosed."""
+    stressed, cut = haircut_history(settlements)
     plans = {p: plan(settlements, principal, apr_pct, p, floor, cap) for p in _grid()}
-    ok = [p for p, pl in plans.items() if not pl["hits_max_tenure"] and pl["expected_days"] >= TARGET_TENURE_DAYS]
+    survives = {p: not plan(stressed, principal, apr_pct, p, floor, cap)["hits_max_tenure"] for p in _grid()}
+    ok = [p for p, pl in plans.items() if survives[p] and not pl["hits_max_tenure"]
+          and pl["expected_days"] >= TARGET_TENURE_DAYS]
     if ok:
         pct, rule = max(ok), "avg_le_edi"
     else:
-        within = [p for p, pl in plans.items() if not pl["hits_max_tenure"]]
+        within = [p for p in _grid() if survives[p] and not plans[p]["hits_max_tenure"]]
         pct, rule = (min(within), "fast_payer") if within else (FLEX_MAX, "max_share")
-    return {"flex_pct": pct, "rule": rule}
+    sp = plan(stressed, principal, apr_pct, pct, floor, cap)
+    return {"flex_pct": pct, "rule": rule, "haircut": cut, "stressed_days": sp["expected_days"],
+            "stressed_hits_max": sp["hits_max_tenure"], "thin_history": len(settlements) < MIN_HISTORY_DAYS}
 
 
 def calibrate_flex_pct(settlements: list[float], principal: float, apr_pct: float,
@@ -139,17 +161,97 @@ def calibrate_flex_pct(settlements: list[float], principal: float, apr_pct: floa
     return calibrate(settlements, principal, apr_pct, floor, cap)["flex_pct"]
 
 
-def _replay_fixed(hist: list[float], edi: float, n_inst: int, max_days: int = FIXED_MAX_DAYS) -> dict[str, Any]:
-    """Fixed EDI over the same cycled history: debit the EDI when the day's settlement covers it, else a ₹236 bounce
-    and the instalment moves to the end. Assumes no bank buffer behind the NACH mandate (biased against Fixed)."""
+def _replay_fixed(hist: list[float], edi: float, n_inst: int, max_days: int = FIXED_MAX_DAYS,
+                  buffer: float = 0.0) -> dict[str, Any]:
+    """Fixed EDI over the same cycled history: debit the EDI when the day's settlement (plus an optional bank buffer,
+    refilled from surplus up to `buffer`) covers it, else a ₹236 bounce and the instalment moves to the end.
+    buffer=0 is the no-bank-balance assumption (biased against Fixed); the sensitivity row uses buffer = 1 EDI."""
     paid = bounces = t = 0
+    bal = buffer
     while paid < n_inst and t < max_days:
-        if hist[t % len(hist)] >= edi:
+        cash = hist[t % len(hist)]
+        if cash + bal >= edi:
             paid += 1
+            bal = min(buffer, bal + cash - edi)
         else:
             bounces += 1
+            bal = min(buffer, bal + cash)
         t += 1
     return {"days": t, "bounces": bounces, "repaid": paid >= n_inst}
+
+
+def out_of_sample(settlements: list[float], principal: float, apr_pct: float,
+                  floor: float = DEFAULT_FLOOR, cap: float = DEFAULT_CAP) -> dict[str, Any] | None:
+    """Calibrate on days 1-60 only, then replay that loan on the unseen days 61-90 (cycled)."""
+    h = [float(c) for c in settlements]
+    if len(h) < 75:
+        return None
+    train, test = h[:60], h[60:]
+    pct = calibrate_flex_pct(train, principal, apr_pct, floor, cap)
+    pred = plan(train, principal, apr_pct, pct, floor, cap)
+    real = _replay_flex(test, pred["total"] - (pred["conversion"] or {}).get("interest_inr", 0.0), pct, floor, cap)
+    real_days = real["days"] + (CONVERT_DAYS if real["residual"] > 0 else 0)
+    return {"train_days": "1-60", "test_days": f"61-{len(h)}", "flex_pct": pct, "predicted_days": pred["expected_days"],
+            "realised_days": real_days, "error_days": real_days - pred["expected_days"],
+            "realised_hits_max": real["residual"] > 0}
+
+
+def expected_loss(settlements: list[float], principal: float, apr_pct: float, flex_pct: float, total: float,
+                  floor: float = DEFAULT_FLOOR, cap: float = DEFAULT_CAP) -> dict[str, Any]:
+    """Seeded 7-day block bootstrap of the history: the share of paths that leave a balance on day 180, the mean
+    residual on those paths, and EL = P(residual) x mean residual x LGD (assumed 65%, the conversion-phase loss)."""
+    h = [float(c) for c in settlements] or [0.0]
+    rng = random.Random(EL_SEED)
+    blocks = [h[i:i + EL_BLOCK] for i in range(0, len(h), EL_BLOCK)]
+    hits, res = 0, []
+    for _ in range(EL_PATHS):
+        path: list[float] = []
+        while len(path) < MAX_TENURE_DAYS:
+            path.extend(rng.choice(blocks))
+        r = _replay_flex(path[:MAX_TENURE_DAYS], total, flex_pct, floor, cap)
+        if r["residual"] > 0:
+            hits += 1
+            res.append(r["residual"])
+    p_hit = hits / EL_PATHS
+    mean_res = sum(res) / len(res) if res else 0.0
+    el = p_hit * mean_res * EL_LGD
+    return {"paths": EL_PATHS, "block_days": EL_BLOCK, "p_residual_at_max": round(p_hit, 3),
+            "mean_residual_inr": round(mean_res, 2), "lgd_assumed": EL_LGD, "expected_loss_inr": round(el, 2),
+            "expected_loss_pct_of_principal": round(el / principal * 100, 2) if principal else 0.0}
+
+
+def scenarios(settlements: list[float], principal: float, apr_pct: float, flex_pct: float,
+              floor: float = DEFAULT_FLOOR, cap: float = DEFAULT_CAP) -> list[dict[str, Any]]:
+    """Slow (sales 20% lower), expected, and worst case (nothing repaid by day 180, all converted to a fixed EDI)."""
+    slow = plan([c * STRESS_HAIRCUT for c in settlements], principal, apr_pct, flex_pct, floor, cap)
+    exp = plan(settlements, principal, apr_pct, flex_pct, floor, cap)
+    worst_res = total_repayable(principal, apr_pct, MAX_TENURE_DAYS)
+    worst_ci = round(worst_res * apr_pct / 100 * CONVERT_DAYS / 365, 2)
+    out = []
+    for name, days, interest in (("slow (sales 20% lower)", slow["expected_days"], slow["interest"]),
+                                 ("expected", exp["expected_days"], exp["interest"]),
+                                 (f"worst case ({MAX_TENURE_DAYS}+{CONVERT_DAYS} days, nothing repaid by day {MAX_TENURE_DAYS})",
+                                  MAX_TENURE_DAYS + CONVERT_DAYS, round(worst_res - principal + worst_ci, 2))):
+        out.append({"scenario": name, "days": days, "interest_inr": interest, "total_inr": round(principal + interest, 2)})
+    return out
+
+
+def weekly_schedule(settlements: list[float], total: float, flex_pct: float, floor: float, cap: float,
+                    conversion: dict | None) -> list[dict[str, Any]]:
+    """Indicative repayment schedule (by week) from the expected replay; plus the conversion phase if any."""
+    r = _replay_flex([float(c) for c in settlements] or [0.0], total - (conversion or {}).get("interest_inr", 0.0),
+                     flex_pct, floor, cap, record=True)
+    out, bal = [], total
+    for w in range(0, len(r["deductions"]), 7):
+        paid = sum(r["deductions"][w:w + 7])
+        bal -= paid
+        out.append({"week": w // 7 + 1, "days": f"{w + 1}-{min(w + 7, len(r['deductions']))}",
+                    "expected_deduction_inr": round(paid, 2), "balance_after_inr": round(max(bal, 0.0), 2)})
+    if conversion:
+        out.append({"week": len(out) + 1, "days": f"{MAX_TENURE_DAYS + 1}-{MAX_TENURE_DAYS + CONVERT_DAYS}",
+                    "expected_deduction_inr": round(conversion["edi_inr"] * CONVERT_DAYS, 2), "balance_after_inr": 0.0,
+                    "note": f"fixed EDI ₹{conversion['edi_inr']:,.2f}/day (backup mandate)"})
+    return out
 
 
 def _charter(p: dict, flex_pct: float, floor: float, cap: float, principal: float, apr_pct: float,
@@ -167,10 +269,10 @@ def _charter(p: dict, flex_pct: float, floor: float, cap: float, principal: floa
          "proof": f"Highest single-day deduction in your schedule: ₹{r['max_deduction']:,.2f}",
          "verified": r["max_deduction"] <= cap + 0.005},
         {"id": "max_share", "title": f"Never more than {share:g}% of a day's sales",
-         "detail": (f"Normally {flex_pct:g}%. On a slow day where {flex_pct:g}% is below the ₹{floor:,.0f} floor we take only "
+         "detail": (f"Normally {flex_pct:g}%. On a slow day where {flex_pct:g}% is below the ₹{floor:,.0f} carry trigger we take only "
                     f"{flex_pct:g}% and carry the gap forward with no penalty; it is caught up on good days, never above "
                     f"{share:g}% of that day's sales."),
-         "proof": (f"Highest share of a day's sales taken: {r['max_share_pct']:.2f}% · carried forward in the 30-day back-test "
+         "proof": (f"Highest share of a day's sales taken: {r['max_share_pct']:.1f}% · carried forward in the 30-day back-test "
                    f"₹{carried_30d:,.2f}, penalty ₹0"),
          "verified": r["max_share_pct"] <= share + 0.01},
         {"id": "no_penal", "title": "No bounce or penal charges on Flex",
@@ -203,7 +305,14 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
     edi = round(fixed_due / tenure_days, 2)
     fx = _replay_fixed(hist, edi, tenure_days)
     fixed_charges = round(fx["bounces"] * BOUNCE_CHARGE, 2)
-    fixed_total = round(fixed_due + fixed_charges, 2)
+    # symmetry with Flex: interest runs for the Fixed loan's actual days (bounced instalments delay repayment)
+    fixed_interest = round(total_repayable(principal, apr_pct, fx["days"]) - principal, 2)
+    fixed_total = round(principal + fixed_interest + fixed_charges, 2)
+    fxb = _replay_fixed(hist, edi, tenure_days, buffer=edi)
+    fxb_interest = round(total_repayable(principal, apr_pct, fxb["days"]) - principal, 2)
+    fxb_total = round(principal + fxb_interest + fxb["bounces"] * BOUNCE_CHARGE, 2)
+    window_all = [c for c in hist[-BACKTEST_DAYS:] if c > 0]
+    need = round(STRESS_NEED_SHARE * sorted(window_all)[len(window_all) // 2], 2) if window_all else 0.0
 
     # ---- 30-day back-test on the merchant's last 30 days of actual settlements (a fresh loan on day 1) ----
     window = hist[-BACKTEST_DAYS:]
@@ -226,8 +335,9 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
         carried_30 += short
         subfloor += int(short > 0)
         f_take = f_ded + (BOUNCE_CHARGE if f_bounce else 0)
-        fixed_stress += int(f_bounce or (cash > 0 and f_take > STRESS_SHARE * cash))
-        flex_stress += int(cash > 0 and x_ded > STRESS_SHARE * cash)
+        # identical test for both plans: the day's sales covered the need, but after repayment + charges they don't
+        fixed_stress += int(cash >= need > 0 and cash - f_take < need)
+        flex_stress += int(cash >= need > 0 and cash - x_ded < need)
         rows.append({"day": d, "settlement": round(cash, 2),
                      "fixed_deduction": round(f_ded, 2), "fixed_bounce": f_bounce,
                      "fixed_bounce_marker": edi if f_bounce else None,
@@ -256,8 +366,10 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
         note = (f"At {flex_pct:g}% your sales would NOT repay the loan within the {MAX_TENURE_DAYS}-day maximum. "
                 f"₹{conv['residual_inr']:,.2f} would remain on day {MAX_TENURE_DAYS} and convert to a fixed EDI of "
                 f"₹{conv['edi_inr']:,.2f}/day for {CONVERT_DAYS} days (₹{conv['interest_inr']:,.2f} extra interest). "
-                f"Choose a higher % to avoid this.")
+                + ("Choose a higher % to avoid this." if flex_pct < FLEX_MAX else
+                   "15% is the maximum share; a smaller loan amount would avoid this."))
     days_diff = p["expected_days"] - fx["days"]
+    interest_diff = round(p["interest"] - fixed_interest, 2)
     return {
         "inputs": {"principal": principal, "apr_pct": apr_pct, "tenure_days": tenure_days,
                    "flex_pct": flex_pct, "floor": floor, "cap": cap},
@@ -282,14 +394,27 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
             "note": note,
         },
         "cost_comparison": {
-            "basis": "Both plans replay the merchant's same 90-day settlement history from day 1 until repaid.",
-            "fixed": {"principal": principal, "interest": round(fixed_due - principal, 2),
+            "basis": "Both plans replay the merchant's same 90-day settlement history from day 1 until repaid; "
+                     "interest runs for each plan's actual days.",
+            "fixed": {"principal": principal, "interest": fixed_interest,
                       "expected_bounce_charges": fixed_charges, "expected_bounces": fx["bounces"],
                       "total": fixed_total, "days_to_repay": fx["days"], "repaid_in_horizon": fx["repaid"]},
             "flex": {"principal": principal, "interest": p["interest"], "expected_bounce_charges": 0.0,
                      "expected_bounces": 0, "total": flex_total, "days_to_repay": p["expected_days"],
                      "hits_max_tenure": hm},
+            "interest_difference_inr": interest_diff,
+            "bounce_charges_avoided_inr": fixed_charges,
             "flex_saves_inr": saving,
+            "sensitivity_bank_buffer": {
+                "buffer_inr": edi, "fixed_bounces": fxb["bounces"], "fixed_days_to_repay": fxb["days"],
+                "fixed_total": fxb_total, "flex_saves_inr": round(fxb_total - flex_total, 2),
+                "text": f"If the merchant kept 1 EDI (₹{edi:,.0f}) in the bank behind the mandate, Fixed would bounce "
+                        f"{fxb['bounces']}× and cost ₹{fxb_total:,.2f}; Flex would then cost ₹{abs(fxb_total - flex_total):,.2f} "
+                        f"{'less' if fxb_total >= flex_total else 'more'}."},
+            "headline": ((f"Flex interest is ₹{abs(interest_diff):,.2f} {'more' if interest_diff > 0 else 'less'} than Fixed. "
+                          if abs(interest_diff) >= 0.01 else "Flex and Fixed interest are the same. ")
+                         + f"Its advantage is liquidity and no penalties: ₹{fixed_charges:,.0f} of expected bounce charges "
+                         f"avoided (assuming no bank buffer behind the mandate)."),
         },
         "fixed_edi": edi,
         "avg_flex_deduction": avg,               # flex total / expected days: like-for-like with the fixed EDI
@@ -302,6 +427,12 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
                      "fixed_model_note": "Fixed EDI is assumed to bounce whenever that day's settlement is below the EDI "
                                          "(no bank-balance buffer behind the NACH mandate), which favours Flex."},
         "daily": rows,
+        "calibration": cal,
+        "risk": {"out_of_sample": out_of_sample(hist, principal, apr_pct, floor, cap),
+                 "expected_loss": expected_loss(hist, principal, apr_pct, flex_pct,
+                                                flex_total - (conv or {}).get("interest_inr", 0.0), floor, cap)},
+        "scenarios": scenarios(hist, principal, apr_pct, flex_pct, floor, cap),
+        "schedule": weekly_schedule(hist, flex_total, flex_pct, floor, cap, conv),
         "trust_charter": _charter(p, flex_pct, floor, cap, principal, apr_pct, round(carried_30, 2)),
         "summary": {
             "fixed_bounces": fb,
@@ -321,7 +452,10 @@ def simulate(settlements: list[float], principal: float, apr_pct: float, tenure_
             "flex_stress_days": flex_stress,
             "stress_days_avoided": fixed_stress - flex_stress,
             "stress_days_avoided_pct": round((fixed_stress - flex_stress) / n * 100, 1) if n else 0.0,
-            "stress_day_definition": (f"Liquidity-stress day: a bounced debit, or repayment plus charges taking more than "
-                                      f"{int(STRESS_SHARE * 100)}% of that day's sales (too little left for stock and wages)."),
+            "stress_need_inr": need,
+            "stress_day_definition": (f"Repayment-induced stress day (same test for both plans): the day's sales covered the "
+                                      f"merchant's working-capital need (₹{need:,.0f} = {int(STRESS_NEED_SHARE * 100)}% of their "
+                                      f"own median daily settlement), but the cash left after repayment and charges did not. "
+                                      f"Flex can fail this test too; its share is capped at {max_share_pct(flex_pct):g}% of sales."),
         },
     }

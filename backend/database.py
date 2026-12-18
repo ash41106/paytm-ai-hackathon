@@ -73,6 +73,18 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             cooling_off_ends TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS flex_collections (
+            collection_id TEXT PRIMARY KEY,
+            merchant_id TEXT NOT NULL,
+            batch_date TEXT NOT NULL,
+            sales_dates TEXT NOT NULL,
+            net_settlement_inr REAL NOT NULL,
+            deduction_inr REAL NOT NULL CHECK (deduction_inr >= 0),
+            carried_forward_inr REAL NOT NULL,
+            outstanding_inr REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (merchant_id, batch_date)
+        );
         CREATE INDEX IF NOT EXISTS ix_consumer_loans_user ON consumer_loans(user_id, status);
         -- the audit trail is append-only: block UPDATE and DELETE at the database level
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_logs
@@ -262,3 +274,23 @@ def reset_consumer_loans(user_id: str) -> int:
     with _lock, _conn() as c:
         n = c.execute("DELETE FROM consumer_loans WHERE user_id=?", (user_id,)).rowcount
     return n
+
+
+def record_collections(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Idempotent: one row per merchant per payout batch; a re-run (retry after a PA timeout) inserts nothing."""
+    ins = 0
+    with _lock, _conn() as c:
+        for r in rows:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO flex_collections (collection_id, merchant_id, batch_date, sales_dates, "
+                "net_settlement_inr, deduction_inr, carried_forward_inr, outstanding_inr, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (r["collection_id"], r["merchant_id"], r["batch_date"], r["sales_dates"], r["net_settlement_inr"],
+                 r["deduction_inr"], r["carried_forward_inr"], r["outstanding_inr"], _now().isoformat()))
+            ins += cur.rowcount
+    return {"inserted": ins, "duplicates_ignored": len(rows) - ins}
+
+
+def reset_collections(merchant_id: str) -> int:
+    with _lock, _conn() as c:
+        return c.execute("DELETE FROM flex_collections WHERE merchant_id = ?", (merchant_id,)).rowcount

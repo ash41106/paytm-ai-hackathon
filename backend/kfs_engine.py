@@ -97,16 +97,32 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
             "total_interest_inr": interest,
             "total_amount_payable_inr": ten["expected_total_repayable"],
             "cost_vs_fixed_edi": sim["cost_comparison"],
+            "scenarios": [{**sc, "apr_all_in_pct": round((sc["interest_inr"] + fee) / max(principal, 1) * 365 / sc["days"] * 100, 2)}
+                          for sc in sim["scenarios"]],
+            "scenario_note": "The cost of a Flex-EDI loan depends on your future sales. APR and total payable are shown for a "
+                             "slow case (sales 20% lower), the expected case and the worst case (nothing repaid by day "
+                             f"{max_days}, the balance then converted to a fixed EDI).",
             "net_disbursed_inr": round(principal - fee, 2),
         },
         "repayment": {
             "mode": "Flex-EDI: a % of the daily Soundbox UPI settlement (pay-as-you-earn)",
-            "flex_edi_pct": flex_pct, "daily_floor_inr": floor, "daily_cap_inr": cap,
+            "flex_edi_pct": flex_pct, "carry_trigger_inr": floor, "daily_cap_inr": cap,
             "no_sales_day": "No deduction on a day with zero settlement",
             "max_share_of_daily_sales_pct": sim["max_share_pct"],
             "slow_day_rule": (f"If {flex_pct:g}% of a day's sales is below the ₹{floor:g} floor, only {flex_pct:g}% is taken; "
                               f"the gap is carried forward with no penalty and caught up on good days, never above "
                               f"{sim['max_share_pct']:g}% of that day's sales or the ₹{cap:g} daily cap."),
+            "carry_forward_clause": (f"Daily deduction D = min(cap, s × p) where s is that payout batch's net settlement "
+                                     f"(after refunds and chargebacks) and p = {flex_pct:g}%. If s × p < ₹{floor:g} "
+                                     f"(the carry trigger), the gap ₹{floor:g} − s × p is added to a carry-forward balance C "
+                                     f"(no interest, no penalty). On a batch where s × p ≥ ₹{floor:g}, D = min(cap, "
+                                     f"s × {sim['max_share_pct']:g}%, s × p + C) and C falls by the extra collected. "
+                                     f"No settlement, no deduction."),
+            "settlement_basis": "Deducted from each T+1 payout batch of your Soundbox settlement, credited to the lender's "
+                                "account (no LSP pool account). Weekend/holiday sales settle in the next business-day batch.",
+            "backup_mandate": (f"A backup UPI-Autopay mandate (max ₹{cap:g}/day) is registered at sanction and used ONLY in "
+                               f"the fixed-EDI conversion after day {max_days}, or after 7 payout batches in a row with ₹0 "
+                               f"collected (you are notified first). It is never used while Flex deductions run normally."),
             "avg_daily_deduction_inr": sim["avg_flex_deduction"],
             "fixed_edi_equivalent_inr": sim["fixed_edi"],
             "prepayment": "Allowed at any time; no foreclosure charge",
@@ -128,6 +144,9 @@ def build_kfs(persona: dict, offer: dict, sim: dict, decision_id: str) -> dict[s
             "escalation": "If unresolved in 30 days: RBI Integrated Ombudsman Scheme — cms.rbi.org.in",
         },
         "trust_charter": sim["trust_charter"],
+        "repayment_schedule_annex": {"basis": "Indicative, by week, from replaying your own 90-day settlement history; "
+                                              "actual deductions follow your actual sales.",
+                                     "weeks": sim["schedule"]},
         "data_privacy": "Data is used only for the consented purpose (CREDIT_UW_90D) under the DPDP Act 2023. You can revoke consent at any time in the app.",
         "first_due_date": (today + timedelta(days=1)).isoformat(),
     }
