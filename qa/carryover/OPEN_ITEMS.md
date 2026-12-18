@@ -19,3 +19,7 @@
 - Tie the review resolver to a logged-in identity (F7) and add a second-reviewer rule above Rs 1 lakh.
 - Report review outcomes (referral rate, % cleared, time to resolve).
 - Add a demo persona or toggle that triggers a review, to show the under-review card.
+
+## From F6 round 5 (passed at 93)
+- Bridge KFS label: "43 days" should read as 43 days in total.
+- When expected sales cover the payments, show "no loan needed, standby bridge up to Rs X" instead of a Rs 0 offer.
