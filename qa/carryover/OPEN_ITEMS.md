@@ -3,3 +3,9 @@
 - [F1 polish] `scorecard_ml.py _synthetic`: step cliffs inside the fraud-signal no-penalty zone (round 3%→10% costs -22; reciprocity 15%→20% costs -102). Smooth them.
 - [F1 polish] Show "Clean transaction pattern" as a pass check; explain or re-anchor the base score of 596.
 - [F3 Flex-EDI] Ramesh's default Flex 13% (₹710/day) costs more than his fixed EDI (₹704/day).
+- [F2 polish] Tile 3's hint says "tests the line cap", but after loan 1 the Hospital bill is declined on FOIR (40%); fix the hint copy.
+- [F2 polish / App] The Merchant/Risk Officer role toggle still shows on the Checkout tab, where it does nothing.
+- [F2 polish] The leftover balance of ₹500 is thin; base it on days-to-payday × average daily spend, or state "₹500 kept for daily spends" in the KFS.
+- [F2 polish] Amortisation assumes past-due instalments were paid; a missed EMI frees line it shouldn't. Document or model it.
+- [F7 Security] RBAC trusts the client-sent X-Role header (`security.py:58`), and the UI itself sends RISK_OFFICER for reset (`client.ts:61`). Use real auth (signed demo tokens / session) or document the limitation clearly.
+- [F2 tests] e2e script: replace fixed sleeps with waits; add consent-sync and Merchant-tab checks.
