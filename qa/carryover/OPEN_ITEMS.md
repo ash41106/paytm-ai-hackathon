@@ -9,3 +9,8 @@
 - [F2 polish] Amortisation assumes past-due instalments were paid; a missed EMI frees line it shouldn't. Document or model it.
 - [F7 Security] RBAC trusts the client-sent X-Role header (`security.py:58`), and the UI itself sends RISK_OFFICER for reset (`client.ts:61`). Use real auth (signed demo tokens / session) or document the limitation clearly.
 - [F2 tests] e2e script: replace fixed sleeps with waits; add consent-sync and Merchant-tab checks.
+
+## From F3 round 3 (passed at 90)
+- Expected loss shows 0 while the out-of-sample check misses: add a slow-period stress to the bootstrap.
+- KFS worst-case APR is lower than expected: lead with total payable and explain why.
+- Headline card and slider price different lenders: let the slider pick the lender.
