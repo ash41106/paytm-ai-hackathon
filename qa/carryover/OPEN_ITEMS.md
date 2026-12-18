@@ -23,3 +23,6 @@
 ## From F6 round 5 (passed at 93)
 - Bridge KFS label: "43 days" should read as 43 days in total.
 - When expected sales cover the payments, show "no loan needed, standby bridge up to Rs X" instead of a Rs 0 offer.
+
+## From F7 round 3 (passed at 92)
+- Lockout can be used as a DoS: key the lock by username and IP, or use progressive delays. In production, use OIDC or the Paytm app session.
