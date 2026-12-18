@@ -37,3 +37,13 @@
 - Merchant view: rows under 3 pts fold into "Other factors" (sum preserved). A combined plan is shown only if it reaches the cut-off; otherwise the decline appeal reads "Re-apply after 90 days of …".
 - Tests: 44. Demo tests now assert the band and decision, not exact scores. New tests cover: ring profile below cut-off, Vikram rejected by both layers, cut-off PD ≈ 12% with monotone bands, flex tenure and interest consistency, KFS disclosure, Priya bounces, folding, and no sub-cut-off plan.
 - Live numbers: Ramesh 779 / ₹60K AUTO_APPROVED (Flex 13%, ~89 d); Priya 668 / ₹65K APPROVED_FLEX_EDI (Flex 9%, ~89 d, 7 vs 0 bounces, +16.7% survival); Vikram 303 REJECTED_FRAUD.
+
+## Re-audit fixes (score_round6.md, 85/100)
+1. **Model card.** Holdout AUC (same spec refit on 80%, scored on an unseen 20%): **0.8469**, vs train AUC 0.9018 in-sample. Both are labelled synthetic. `GET /api/risk/model-card` (RISK_OFFICER) covers the SYNTHETIC training data, metrics, the PD calibration multiplier ×2.5 (`PD_CALIBRATION_MULT`, shared with the F8 base case), intended use / not-for, inputs, limitations, fairness and the monitoring plan. The scorecard returns `holdout_auc`, `auc_label` and `pd_calibrated`; the Risk KPI shows "PD x% (×2.5 plan y%) · AUC 0.9018 in-sample / 0.8469 holdout (synthetic)".
+2. **Bureau / KYC / AA plug-ins.** New `bureau_stub.py` (all `available: False` in the demo). Rules: 90+ DPD or a write-off in 12 months → DECLINED_BUREAU; PEP / sanctions / KYC failure → DECLINED_KYC. `data_sources` in analyze lists "Bureau (CIC): not available in demo (stub)", the KYC line and the AA line.
+3. **Wording.** "Eligible with partner NBFCs (indicative)", with a `decision_basis` line: the lender's own decision at KFS acceptance is final. A Starter variant has its own label.
+4. **Cold start.** `history_days` is a new feature. 30–89 days gives APPROVED_STARTER with a cohort-prior limit (10% of monthly GMV, ₹5k–₹15k; APR capped at 36%). Monthly GMV is measured over the merchant's own history. Under 30 days gives DECLINED_THIN_FILE.
+5. **Hygiene.** `compute_features` nets refunds, chargebacks and reversals and drops outage days through `collections_engine.clean_daily`, the same as the F3 replay.
+- **Demo outcomes unchanged:** Ramesh 779 AUTO_APPROVED ₹60k, Priya 668 APPROVED_FLEX_EDI ₹65k, Vikram 303 REJECTED_FRAUD.
+- **Tests:** `backend/tests/test_underwriting_reaudit.py` has 5 tests (model card and holdout, unchanged decisions plus stub lines, bureau/KYC declines, starter vs thin, refund netting).
+- **Gates:** pytest 233 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check of the 3 personas plus the Risk KPI: 0 console errors.

@@ -14,7 +14,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
 }) {
   const a = analysis
   const f = a.features
-  const rejected = a.decision !== 'AUTO_APPROVED' && a.decision !== 'APPROVED_FLEX_EDI'
+  const rejected = a.decision !== 'AUTO_APPROVED' && a.decision !== 'APPROVED_FLEX_EDI' && a.decision !== 'APPROVED_STARTER'
   const fraudReject = a.decision === 'REJECTED_FRAUD'
   const [flexPct, setFlexPct] = useState(a.flex_edi.inputs.flex_pct)
   const [sim, setSim] = useState<FlexSim>(a.flex_edi)
@@ -226,13 +226,14 @@ function ApprovalCard({ a, sim, lender }: { a: Analysis; sim: FlexSim; lender?: 
     <div className="card relative overflow-hidden bg-gradient-to-br from-navy to-[#0b4bb3] p-6 text-white">
       <div className="absolute -right-10 -top-10 h-40 w-40 rounded-full bg-cyan/20 blur-2xl" />
       <div className="flex items-center gap-2 text-sm font-semibold text-cyan">
-        <BadgeCheck className="h-5 w-5" /> {seasonal ? 'Approved with Dynamic Flex-EDI' : 'Pre-approved · 1-tap disbursal'}
+        <BadgeCheck className="h-5 w-5" /> {a.decision === 'APPROVED_STARTER' ? 'Starter limit (new merchant, indicative)' : seasonal ? 'Eligible with partner NBFCs (indicative) · Dynamic Flex-EDI' : 'Eligible with partner NBFCs (indicative)'}
       </div>
       <div className="num mt-2 text-4xl font-extrabold">{inr(a.approved_limit)}</div>
       <div className="mt-1 text-sm text-white/75">
         Working capital{lender ? ` · ${lender.lender_name}: ${sim.inputs.apr_pct}% p.a., all-in ${lender.all_in_apr_pct}% at the default share · ${sim.tenure.expected_days}-day expected tenure at ${sim.inputs.flex_pct}%` : ''} · no collateral · no paperwork
         {maxLimit > a.approved_limit && <> · up to {inr(maxLimit)} with a seasonal-friendly lender</>}
       </div>
+      {a.decision_basis && <div data-testid="decision-basis" className="mt-1 text-[11px] text-white/70">{a.decision_basis} {a.data_sources.join(' · ')}</div>}
       <div className="mt-4 flex flex-wrap gap-2 text-xs">
         <span className="chip bg-white/10 text-white"><Wallet className="h-3.5 w-3.5" /> Flex-EDI avg {inr(sim.avg_flex_deduction)}/day (fixed EDI {inr(sim.fixed_edi)})</span>
         <span className="chip bg-white/10 text-white"><Repeat className="h-3.5 w-3.5" /> Auto-deducted from Soundbox settlement</span>

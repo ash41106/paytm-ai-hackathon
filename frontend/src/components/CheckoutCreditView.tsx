@@ -16,7 +16,7 @@ const KFS_LABELS: Record<string, string> = {
   lender: 'Lender', credit_amount_inr: 'Credit amount', paid_from_your_balance_today_inr: 'Paid from your balance today',
   processing_fee_inr: 'Processing fee (one-time)', interest_inr: 'Interest', all_in_apr_pct: 'All-in APR',
   apr_basis: 'APR basis', total_cost_of_credit_inr: 'Total cost of credit', repayment_schedule: 'Repayment schedule',
-  penal_charges: 'Penal charges', cooling_off: 'Cooling-off / look-up', disbursal: 'Disbursal', grievance: 'Grievance redressal',
+  penal_charges: 'Penal charges', cooling_off: 'Cooling-off / look-up', disbursal: 'Disbursal', disbursal_basis: 'Disbursal basis', mandate: 'UPI-Autopay mandate', cic_reporting: 'Credit bureau reporting', grievance: 'Grievance redressal',
 }
 const fmtKfs = (k: string, v: string | number) =>
   typeof v === 'number' ? (k.endsWith('_pct') ? `${v}%` : inr(v, 2)) : v
@@ -61,7 +61,7 @@ export default function CheckoutCreditView({ consent, onConsent }: { consent: Co
     setBusy(true); setErr(null)
     if (!idemKey.current) idemKey.current = `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     try {
-      setLoan(await api.checkoutAccept(bill.cat, bill.amount, offer.n_instalments, ack, idemKey.current))
+      setLoan(await api.checkoutAccept(bill.cat, bill.amount, offer.n_instalments, ack, idemKey.current, offer.kfs_sha256))
       setKfsOpen(false)
       await loadPre()
     } catch (e) {
@@ -117,6 +117,7 @@ export default function CheckoutCreditView({ consent, onConsent }: { consent: Co
               <div className="mt-3 space-y-1 text-left text-xs text-emerald-900">
                 <div>Loan id <b className="font-mono">{loan.loan_id}</b></div>
                 <div>Cooling-off until <b>{loan.cooling_off_ends}</b>: cancel by repaying the principal, no fee</div>
+                {loan.mandate && <div data-testid="mandate">UPI-Autopay mandate {loan.mandate.status} · max {inr(loan.mandate.max_debit_inr, 2)} per debit on {loan.mandate.debit_dates.join(', ')}</div>}
                 <div>Next auto-debit {loan.schedule[1]?.due}: {inr(loan.schedule[1]?.amount ?? 0, 2)}</div>
               </div>
             </div>

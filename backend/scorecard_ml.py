@@ -50,6 +50,7 @@ class CreditPolicy:
 
 
 POLICY = CreditPolicy()
+PD_CALIBRATION_MULT = 2.5   # shared with unit_economics (base case) until live vintages exist
 CUTOFF = POLICY.cutoff
 REVIEW_PATH = "90 days of organic customer collections on your Soundbox triggers a fresh review."
 
@@ -107,12 +108,45 @@ class Scorecard:
             self.version = "pulsecredit-gbc-occlusion-v1.3"
         from sklearn.metrics import roc_auc_score
         self.train_auc = round(float(roc_auc_score(y, self._pd(X))), 4)
+        # holdout AUC: the same model spec refit on 80% and scored on the unseen 20% (the demo model itself is unchanged)
+        self.holdout_auc = self._holdout_auc(X, y)
         # Anchor: the model's own expected value (TreeSHAP bias) scores self.base_score, so feature rows sum to the score.
         self.expected_margin = self._shap_bias(X[:1]) if HAVE_XGB else float(np.mean(self._margin(X)))
         # Base score of the average applicant, set so that score == cutoff exactly at TARGET_PD_AT_CUTOFF:
         # cutoff = base - PDO * (logit(target) - expected)  =>  base = cutoff + PDO * (logit(target) - expected)
         t = TARGET_PD_AT_CUTOFF
         self.base_score = int(round(POLICY.cutoff + PDO_FACTOR * (math.log(t / (1 - t)) - self.expected_margin)))
+
+    def _holdout_auc(self, X: np.ndarray, y: np.ndarray) -> float:
+        from sklearn.base import clone
+        from sklearn.metrics import roc_auc_score
+        idx = np.random.default_rng(11).permutation(len(y))
+        cut = int(0.8 * len(y))
+        tr, te = idx[:cut], idx[cut:]
+        m = clone(self.model)
+        m.fit(X[tr], y[tr])
+        return round(float(roc_auc_score(y[te], m.predict_proba(X[te])[:, 1])), 4)
+
+    def model_card(self) -> dict[str, Any]:
+        return {
+            "model_version": self.version,
+            "training_data": "SYNTHETIC: 6,000 simulated MSME cash-flow profiles with a known generating process "
+                             "(not real borrower outcomes).",
+            "metrics": {"train_auc_in_sample": self.train_auc, "holdout_auc_20pct": self.holdout_auc,
+                        "label": "Both AUCs are measured on synthetic data; real discrimination is unknown until live vintages."},
+            "pd_calibration": {"multiplier": PD_CALIBRATION_MULT,
+                               "note": "Scorecard PDs are multiplied ×2.5 for pricing/loss planning until live vintages "
+                                       "(same multiplier as the unit-economics base case)."},
+            "intended_use": "Indicative eligibility and limit for Soundbox merchants, routed to partner NBFCs whose own "
+                            "credit decision at KFS acceptance is final.",
+            "not_for": "Consumer credit, collections prioritisation, or any decision without the lender's BRE.",
+            "inputs": "12 UPI cash-flow features + 3 fraud-graph signals; bureau / KYC / AA are plug-in stubs in the demo.",
+            "limitations": ["Synthetic training data", "No bureau data in the demo", "Monotone constraints are expert-set",
+                            "Seasonality only from 90 days of history"],
+            "fairness": "No protected attributes are used; proxies (city, category) to be tested for disparate impact.",
+            "monitoring_plan": "Monthly PSI on each feature and the score, vintage default curves vs predicted PD, "
+                               "reason-code stability; retrain when PSI > 0.25 or calibration drifts > 20%.",
+        }
 
     def pd_at(self, score: float) -> float:
         """Model PD implied by a score on this scale."""
@@ -190,6 +224,8 @@ class Scorecard:
                             "text": f"{score - unclipped:+d} pts: {lbl}"})
         return {"score": score, "base_score": self.base_score, "pd_bands": self.pd_bands(), "probability_of_default": round(pd_, 4),
                 "reason_codes": reasons, "merchant_reason_codes": merchant_view(reasons), "model_version": self.version, "train_auc": self.train_auc,
+                "holdout_auc": self.holdout_auc, "auc_label": "synthetic data (train in-sample / 20% holdout)",
+                "pd_calibrated": round(min(0.99, pd_ * PD_CALIBRATION_MULT), 4), "pd_calibration_mult": PD_CALIBRATION_MULT,
                 "explainer": "XGBoost TreeSHAP (exact, additive)" if HAVE_XGB else "Occlusion attribution + residual"}
 
 
@@ -274,13 +310,48 @@ def thin_file_reasons(feats: dict[str, float]) -> list[str]:
     return out
 
 
-def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[str, Any]:
-    """Decision, limit, APR (None unless approved) and an honest rejection message consistent with the score."""
+STARTER_MIN_HISTORY, STARTER_MAX_INR, STARTER_GMV_SHARE, STARTER_MIN_INR = 30, 15000, 0.10, 5000
+
+
+def starter_limit(monthly_gmv: float) -> int:
+    """Cohort-prior starter limit for a merchant with 30–89 days of history: 10% of monthly GMV, ₹5k–₹15k."""
+    v = int(min(STARTER_MAX_INR, STARTER_GMV_SHARE * monthly_gmv) // 1000 * 1000)
+    return v if v >= STARTER_MIN_INR else 0
+
+
+def decide(feats: dict[str, float], fraud: dict[str, Any], score: int, bureau: dict | None = None,
+           kyc: dict | None = None) -> dict[str, Any]:
+    """Decision, limit, APR (None unless approved) and an honest rejection message consistent with the score.
+    Bureau and KYC are plug-in inputs (stubs in the demo): a 90+ DPD / write-off or a PEP/sanctions hit declines."""
+    bureau, kyc = bureau or {}, kyc or {}
     flagged = bool(fraud["is_fraud_flagged"])
     thin = thin_file_reasons(feats)
-    limit = 0 if (flagged or thin or fraud.get("refer_for_review")) else limit_for(score, feats["monthly_gmv"], False)
+    hist = int(feats.get("history_days", 90))
+    # 30–89 days of history: a cohort-prior STARTER limit instead of a full limit or an outright decline
+    starter = STARTER_MIN_HISTORY <= hist < 90 and not flagged and not fraud.get("refer_for_review") \
+        and starter_limit(feats["monthly_gmv"]) > 0
+    if hist < STARTER_MIN_HISTORY and f"history" not in " ".join(thin):
+        thin = thin + [f"{hist} days of Soundbox history (need {STARTER_MIN_HISTORY} for a starter limit, 90 for a full limit)"]
+    bureau_bad = bool(bureau.get("dpd90_last_12m") or bureau.get("written_off"))
+    kyc_bad = bool(kyc.get("pep") or kyc.get("sanctions_hit") or kyc.get("status") == "FAILED")
+    limit = 0 if (flagged or thin or fraud.get("refer_for_review") or bureau_bad or kyc_bad) else limit_for(score, feats["monthly_gmv"], False)
     rejection = None
-    if flagged:
+    if kyc_bad:
+        decision = "DECLINED_KYC"
+        rejection = {"title": "We could not complete identity checks", "summary": "Your KYC / screening check needs attention.",
+                     "evidence": ["KYC / PEP / sanctions screening did not pass"],
+                     "appeal": "Complete video-KYC again or contact the Grievance Redressal Officer."}
+    elif bureau_bad:
+        decision = "DECLINED_BUREAU"
+        rejection = {"title": "Recent repayment issues on your credit report",
+                     "summary": "A 90+ day overdue or written-off loan in the last 12 months was found on your credit report.",
+                     "evidence": ["Credit bureau: 90+ DPD or write-off in the last 12 months"],
+                     "appeal": "Clear the overdue account; we re-check automatically after 90 days. You may dispute the record with the bureau."}
+    elif starter:
+        decision = "APPROVED_STARTER"
+        limit = starter_limit(feats["monthly_gmv"])
+        thin = []
+    elif flagged:
         decision = "REJECTED_FRAUD"
         rejection = {
             "title": "Application not approved: circular-trading risk",
@@ -331,8 +402,8 @@ def decide(feats: dict[str, float], fraud: dict[str, Any], score: int) -> dict[s
         }
     else:
         decision = "APPROVED_FLEX_EDI" if feats["cashflow_volatility_index"] > POLICY.flex_volatility else "AUTO_APPROVED"
-    approved = decision in ("AUTO_APPROVED", "APPROVED_FLEX_EDI")
-    return {"decision": decision, "limit": limit if approved else 0, "apr": apr_for(score) if approved else None,
+    approved = decision in ("AUTO_APPROVED", "APPROVED_FLEX_EDI", "APPROVED_STARTER")
+    return {"decision": decision, "limit": limit if approved else 0, "apr": min(36.0, apr_for(score)) if approved else None,
             "rejection": rejection}
 
 
@@ -388,7 +459,7 @@ def counterfactuals(sc: Scorecard, feats: dict[str, float], fraud: dict[str, Any
         return []
     x = to_vector(feats, fraud)
     gi = FEATURES.index("monthly_gmv_lakh")
-    declined = decision not in (None, "AUTO_APPROVED", "APPROVED_FLEX_EDI") or score < CUTOFF
+    declined = decision not in (None, "AUTO_APPROVED", "APPROVED_FLEX_EDI", "APPROVED_STARTER") or score < CUTOFF
     low_gmv = decision == "DECLINED_LOW_GMV"
     tips, changes_all = [], {}
     for name, fn, text, horizon in _CF:

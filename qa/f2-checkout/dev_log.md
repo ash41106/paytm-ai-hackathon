@@ -27,3 +27,14 @@ Gates: pytest **71 passed** (44 F1 + 27 F2). `npm run build` passes with 0 TS er
 7. **UI e2e:** a new `frontend/e2e/checkout.e2e.mjs` (playwright-core, env `E2E_URL`/`CHROME_PATH`/`PW_DIR`), documented in the README.
 
 Gates: pytest **79 passed** (44 F1 + 35 F2). Build passes with 0 TS errors. Smoke against :8100 gives 27/27 PASS. UI e2e gives **18/18 PASS, 0 console errors**.
+
+## Re-audit fixes (score_round4.md, 88/100)
+1. **KFS bound at accept.** Each offer carries `kfs_sha256` (canonical JSON of the offer incl. its KFS summary). Accept requires it, re-evaluates atomically and returns 409 KFS_CHANGED on a mismatch, creating no loan. The hash is stored in the sanction audit row.
+2. **Idempotency key required** (8–64 chars, one per checkout session; the UI already generates one). The same key twice gives one loan and `idempotent_replay`.
+3. **Bureau obligations.** `evaluate_profile(..., bureau=)` adds the CIC existing EMIs into FOIR (stub ₹0 in the demo, and the check text says "bureau not available in demo (stub)"). A ₹15k bureau EMI flips Electricity to DECLINED. The KFS and accept state CIC reporting by the lender.
+4. **UPI-Autopay mandate step (simulated).** The KFS clause says the max per debit = the largest instalment, on scheduled dates only. Accept returns `mandate {status REGISTERED (simulated), max_debit_inr, debit_dates}`. `simulate_mandate_failure` gives 409 MANDATE_FAILED with no loan and an audit row. The UI shows the mandate line after sanction.
+5. **Disbursal-to-biller basis** is stated in the KFS: the lender pays the biller's settlement account over the PA rail as payment of this bill, never to the borrower or a Paytm pool.
+6. **Salary-detection fallback.** If no "payroll" payer exists, the largest recurring monthly credit from one payer (≥ 2 months, ≥ ₹10k, CV < 15%) is used, and `salary_source` records the basis.
+- **Tests** (test_checkout.py, 5 new): KFS hash 409 then OK with mandate; key required and replay; mandate failure gives no loan; bureau EMIs in FOIR; salary fallback. The older accept tests now evaluate first and bind the hash (`acc()` helper). The smoke test adds a wrong-hash 409 and a mandate check.
+- **Demo story unchanged:** Electricity ₹12,000 → ₹4,000 today + 2 instalments, approved; the Flight/Hospital sequence is as before.
+- **Gates:** pytest 233 passed. `npm run build` OK. smoke FAILURES: 0. checkout e2e FAILURES: 0 (0 console errors).

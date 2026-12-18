@@ -13,6 +13,8 @@ consumers programmatically. `profile_for()` / `preapproved()` read the persona d
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import time
 import uuid
@@ -93,6 +95,17 @@ def build_profile(df: pd.DataFrame, upi: str, bills: pd.DataFrame, days: int = D
     """Pure: behavioural profile from UPI transactions and the bill ledger (due date vs paid date)."""
     inflow = df[df["payee"] == upi]
     salary = inflow[inflow["payer"].str.contains("payroll")]
+    salary_source = "payer handle contains 'payroll'"
+    if salary.empty and len(inflow):
+        # fallback: the largest recurring monthly credit from one payer (>= 2 months, >= ₹10k, amount CV < 15%)
+        g = inflow[inflow["amount"] >= 10000].groupby("payer")
+        cands = [(payer, x) for payer, x in g if x["ts"].dt.to_period("M").nunique() >= 2
+                 and x["amount"].std(ddof=0) / x["amount"].mean() < 0.15]
+        if cands:
+            payer, salary = max(cands, key=lambda t: t[1]["amount"].sum())
+            salary_source = f"recurring monthly credit from one payer ({len(salary)} credits); production: AA statement / employer list"
+        else:
+            salary_source = "no salary pattern found (production: AA bank-statement classifier)"
     sal = salary["amount"].to_numpy(dtype=float)
     out = df[df["payer"] == upi]
     sal_days = salary["ts"].dt.day
@@ -100,6 +113,7 @@ def build_profile(df: pd.DataFrame, upi: str, bills: pd.DataFrame, days: int = D
     on_time = int((bills["paid_date"] <= bills["due_date"]).sum()) if len(bills) else 0
     months = days / 30
     return {
+        "salary_source": salary_source,
         "salary_credits": int(len(sal)),
         "expected_salary_credits": int(round(months)),
         "avg_salary": float(sal.mean()) if len(sal) else 0.0,
@@ -176,7 +190,7 @@ def build_offer(amount: float, balance: float, n: int, today: date, salary_day: 
         {"n": i + 2, "due": d.isoformat(), "amount": a, "note": "Auto-debit the day after salary credit"}
         for i, (d, a) in enumerate(zip(dates, parts))]
     cooling = (today + timedelta(days=COOLING_OFF_DAYS)).isoformat()
-    return {
+    offer = {
         "product": f"Pay in {n}",
         "n_instalments": n,
         "lender": LENDER,
@@ -207,16 +221,28 @@ def build_offer(amount: float, balance: float, n: int, today: date, salary_day: 
             "penal_charges": f"₹{PENAL_CHARGE_INR:.0f} flat per overdue instalment (incl. GST), only after 7 days past due; no penal interest",
             "cooling_off": f"{COOLING_OFF_DAYS} days (until {cooling}): exit by repaying the principal, no fee charged",
             "disbursal": "Direct to the biller (lender account to biller account); never via a third-party pool",
+            "disbursal_basis": ("The lender pays the financed amount straight to the biller's settlement account over the "
+                                "payment-aggregator rail as payment of THIS bill (the borrower authorises it at checkout); "
+                                "the money never reaches the borrower or a Paytm pool account (RBI DLD 2025)."),
+            "mandate": (f"UPI-Autopay mandate registered at checkout (UPI PIN), max ₹{max(parts):,.2f} per debit, only on the "
+                        f"scheduled dates; revocable after the loan closes. If the mandate fails, no loan is created."),
+            "cic_reporting": "The lender reports this loan to all four credit bureaus (CICs) monthly.",
             "grievance": GRIEVANCE,
         },
     }
+    # the KFS the borrower sees is bound by hash: accept must present it, any change in terms gives 409 KFS_CHANGED
+    offer["kfs_sha256"] = hashlib.sha256(json.dumps(offer, sort_keys=True, default=str).encode()).hexdigest()
+    return offer
 
 
 # ---------------- decision ----------------
 def evaluate_profile(p: dict[str, Any], balance: float, category: str, amount: float,
                      open_loans: list[dict[str, Any]], today: date, n: int = DEFAULT_SPLIT,
-                     _counter: bool = True) -> dict[str, Any]:
-    """Pure decision for any consumer profile. `balance` is the balance available right now."""
+                     _counter: bool = True, bureau: dict | None = None) -> dict[str, Any]:
+    """Pure decision for any consumer profile. `balance` is the balance available right now.
+    `bureau`: the CIC pull (a stub in the demo): its existing EMIs count towards FOIR."""
+    import bureau_stub
+    bureau = bureau if bureau is not None else bureau_stub.bureau_pull("consumer")
     rule = CATEGORY_RULES[category]
     ex = exposure(open_loans, today)
     stability = stability_index(p)
@@ -240,7 +266,8 @@ def evaluate_profile(p: dict[str, Any], balance: float, category: str, amount: f
     offer = build_offer(amount, balance, n, today, p["salary_day"])
     principal = offer["credit_amount_inr"]
     cat_line = rule["max_share_of_salary"] * p["avg_salary"]
-    total_emi = ex["existing_monthly_emi_inr"] + offer["monthly_emi_inr"]
+    bureau_emi = float(bureau.get("existing_emi_inr") or 0.0)
+    total_emi = ex["existing_monthly_emi_inr"] + bureau_emi + offer["monthly_emi_inr"]
     foir = total_emi / disposable if disposable else 9.9
     checks = [
         {"id": "salary_stability", "check": f"Salary inflow stability ({p['salary_credits']}/{p['expected_salary_credits']} credits, "
@@ -255,7 +282,9 @@ def evaluate_profile(p: dict[str, Any], balance: float, category: str, amount: f
         {"id": "exposure_cap", "check": f"Within the pre-approved line (₹{line_available:,.0f} of ₹{line:,.0f} free)",
          "pass": principal <= line_available, "value": principal, "threshold": round(line_available, 2),
          "reason": f"Open checkout loans already use ₹{ex['outstanding_principal_inr']:,.0f} of the ₹{line:,.0f} line", "hard": False},
-        {"id": "foir", "check": f"Affordability: all EMIs ≤ {FOIR_MAX:.0%} of monthly disposable income", "pass": foir <= FOIR_MAX,
+        {"id": "foir", "check": f"Affordability: all EMIs ≤ {FOIR_MAX:.0%} of monthly disposable income (incl. bureau "
+         f"obligations ₹{bureau_emi:,.0f}{'' if bureau.get('available') else ': bureau not available in demo (stub)'})",
+         "pass": foir <= FOIR_MAX,
          "value": round(foir, 3), "threshold": FOIR_MAX,
          "reason": f"EMIs of ₹{total_emi:,.0f}/month would exceed {FOIR_MAX:.0%} of disposable income ₹{disposable:,.0f}", "hard": False},
     ]
@@ -336,4 +365,5 @@ def new_loan_record(res: dict[str, Any], offer: dict[str, Any], consent_hash: st
         "fee_inr": offer["processing_fee_inr"], "apr_pct": offer["apr_pct"], "monthly_emi_inr": offer["monthly_emi_inr"],
         "n_instalments": offer["n_instalments"], "schedule": offer["installments"], "idempotency_key": idem,
         "consent_hash": consent_hash, "cooling_off_ends": (today + timedelta(days=COOLING_OFF_DAYS)).isoformat(),
+        "kfs_sha256": offer.get("kfs_sha256"),
     }

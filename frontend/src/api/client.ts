@@ -100,9 +100,10 @@ export const api = {
   checkoutPreapproved: () => request<CheckoutPreapproved>('GET', '/api/checkout/preapproved?user_id=consumer_arjun'),
   checkout: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments = 3) =>
     request<CheckoutResult>('POST', '/api/checkout/evaluate', { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments }),
-  checkoutAccept: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments: number, kfs_acknowledged: boolean, idempotency_key: string) =>
+  checkoutAccept: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments: number, kfs_acknowledged: boolean,
+    idempotency_key: string, kfs_sha256: string) =>
     request<CheckoutAcceptResult>('POST', '/api/checkout/accept',
-      { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments, kfs_acknowledged, idempotency_key }),
+      { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments, kfs_acknowledged, idempotency_key, kfs_sha256 }),
   // demo reset is privileged and maker-checker: officer 1 requests, a different officer 2 approves (both demo logins)
   checkoutReset: async () => {
     const r1 = await request<{ approval_id: number }>('POST', '/api/checkout/reset', { user_id: 'consumer_arjun' }, STAFF)

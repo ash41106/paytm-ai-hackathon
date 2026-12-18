@@ -32,6 +32,14 @@ def arjun(client):
     ro_reset(client)
 
 
+def acc(client, *a, key=None, **kw):
+    """Accept as the UI does (F2 re-audit): evaluate first, bind the shown KFS hash, one idempotency key per session."""
+    import uuid
+    ev = client.post("/api/checkout/evaluate", json=_body(*a, **{k: v for k, v in kw.items() if k != "kfs_acknowledged"})).json()
+    h = (ev.get("offer") or {}).get("kfs_sha256") or "0" * 64
+    return client.post("/api/checkout/accept", json=_body(*a, **kw, kfs_sha256=h, idempotency_key=key or uuid.uuid4().hex[:16]))
+
+
 def _body(cat="Electricity Bill", amt=12000, **kw):
     return {"user_id": U, "merchant_category": cat, "checkout_amount": amt, **kw}
 
@@ -89,7 +97,7 @@ def test_not_needed_when_balance_covers(arjun):
     assert r["decision"] == "NOT_NEEDED" and r["offer"] is None and not r["approved"] and r["shortfall_inr"] == 0
     r = arjun.post("/api/checkout/evaluate", json=_body(amt=1000)).json()
     assert r["decision"] == "NOT_NEEDED"
-    res = arjun.post("/api/checkout/accept", json=_body(amt=1000, kfs_acknowledged=True))
+    res = acc(arjun, amt=1000, kfs_acknowledged=True)
     assert res.status_code == 409 and res.json()["detail"]["code"] == "NOT_NEEDED"
 
 
@@ -118,7 +126,7 @@ def test_accept_requires_kfs_ack(arjun):
 
 
 def test_accept_creates_loan_and_audit(arjun):
-    r = arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True))
+    r = acc(arjun, kfs_acknowledged=True)
     assert r.status_code == 200, r.text
     j = r.json()
     assert j["status"] == "SANCTIONED" and j["loan_id"].startswith("CHK-")
@@ -131,14 +139,13 @@ def test_accept_creates_loan_and_audit(arjun):
 
 
 def test_idempotent_accept(arjun):
-    b = _body(kfs_acknowledged=True, idempotency_key="demo-key-0001")
-    a1, a2 = arjun.post("/api/checkout/accept", json=b).json(), arjun.post("/api/checkout/accept", json=b).json()
+    a1, a2 = acc(arjun, kfs_acknowledged=True, key="demo-key-0001").json(), acc(arjun, kfs_acknowledged=True, key="demo-key-0001").json()
     assert a1["loan_id"] == a2["loan_id"] and a2["idempotent_replay"] and len(db.open_consumer_loans(U)) == 1
 
 
 # ---------------- exposure ----------------
 def test_exposure_reduces_line_and_balance_then_declines_with_counter_offer(arjun):
-    assert arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True)).status_code == 200
+    assert acc(arjun, kfs_acknowledged=True).status_code == 200
     pre = arjun.get(f"/api/checkout/preapproved?user_id={U}").json()
     assert pre["line_available_inr"] == 27500 - 8000 and pre["available_balance"] == 800
     assert pre["exposure"]["existing_monthly_emi_inr"] == 4060
@@ -148,19 +155,19 @@ def test_exposure_reduces_line_and_balance_then_declines_with_counter_offer(arju
     co = r["counter_offer"]
     assert co["type"] == "LONGER_SPLIT" and co["n_instalments"] > 3 and co["offer"]["installments"][0]["amount"] <= 800 - ce.reserve_for(800)
     # accepting the counter-offer works; then the line is nearly used up and the hospital bill gets a smaller-amount offer
-    assert arjun.post("/api/checkout/accept", json=_body("Flight Booking", 15500, n_instalments=co["n_instalments"],
-                                                          kfs_acknowledged=True)).status_code == 200
+    assert acc(arjun, "Flight Booking", 15500, n_instalments=co["n_instalments"],
+                                                          kfs_acknowledged=True).status_code == 200
     r3 = arjun.post("/api/checkout/evaluate", json=_body("Hospital", 20000)).json()
     assert r3["decision"] == "DECLINED" and "exposure_cap" in [c["id"] for c in r3["checks"] if not c["pass"]]
     assert r3["counter_offer"] is None or r3["counter_offer"]["type"] == "SMALLER_AMOUNT"
-    rej = arjun.post("/api/checkout/accept", json=_body("Hospital", 20000, kfs_acknowledged=True))
+    rej = acc(arjun, "Hospital", 20000, kfs_acknowledged=True)
     assert rej.status_code == 409 and rej.json()["detail"]["reasons"]
     assert sum(l["principal_inr"] for l in db.open_consumer_loans(U)) <= 27500
 
 
 def test_concurrent_accepts_never_exceed_limits(arjun):
     with ThreadPoolExecutor(6) as ex:
-        codes = list(ex.map(lambda _: arjun.post("/api/checkout/accept", json=_body("Hospital", 20000, kfs_acknowledged=True)).status_code,
+        codes = list(ex.map(lambda _: acc(arjun, "Hospital", 20000, kfs_acknowledged=True).status_code,
                             range(6)))
     assert codes.count(200) == 1 and codes.count(409) == 5  # 2nd+ loan: line/FOIR exhausted, declined with reasons
     loans = db.open_consumer_loans(U)
@@ -168,7 +175,7 @@ def test_concurrent_accepts_never_exceed_limits(arjun):
 
 
 def test_reset_restores_demo_state(arjun):
-    arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True))
+    acc(arjun, kfs_acknowledged=True)
     assert ro_reset(arjun).json()["loans_removed"] == 1
     assert db.open_consumer_loans(U) == []
 
@@ -205,7 +212,7 @@ def test_consent_required(client):
     try:
         assert client.post("/api/checkout/evaluate", json=_body()).status_code == 403
         assert client.get(f"/api/checkout/preapproved?user_id={U}").status_code == 403
-        r = client.post("/api/checkout/accept", json=_body(kfs_acknowledged=True))
+        r = acc(client, kfs_acknowledged=True)
         assert r.status_code == 403 and r.json()["detail"]["code"] == "DPDP_CONSENT_MISSING"
     finally:
         client.post("/api/consent/toggle", json={"subject_id": U, "action": "grant"})
@@ -271,3 +278,49 @@ def test_reset_risk_officer_allowed_and_audited(client, monkeypatch):
     assert r.status_code == 200
     row = next(l for l in db.list_audit(10) if l["event_type"] == "CHECKOUT_DEMO_RESET")
     assert row["details"]["requested_by"] == "risk.officer.1" and row["details"]["approved_by"] == "risk.officer.2"
+
+
+# ---------------- F2 re-audit ----------------
+def test_kfs_hash_bound_at_accept(arjun):
+    ev = arjun.post("/api/checkout/evaluate", json=_body()).json()
+    h = ev["offer"]["kfs_sha256"]
+    assert len(h) == 64 and "disbursal_basis" in ev["offer"]["kfs_summary"] and "UPI-Autopay" in ev["offer"]["kfs_summary"]["mandate"]
+    bad = arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True, kfs_sha256="a" * 64, idempotency_key="kfs-bad-0001"))
+    assert bad.status_code == 409 and bad.json()["detail"]["code"] == "KFS_CHANGED" and db.open_consumer_loans(U) == []
+    ok = arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True, kfs_sha256=h, idempotency_key="kfs-ok-0001")).json()
+    assert ok["kfs_sha256"] == h and ok["mandate"]["status"].startswith("REGISTERED") and ok["cic_reporting"]
+    assert ok["mandate"]["max_debit_inr"] == max(i["amount"] for i in ok["schedule"][1:])
+
+
+def test_idempotency_key_required_and_replays(arjun):
+    h = arjun.post("/api/checkout/evaluate", json=_body()).json()["offer"]["kfs_sha256"]
+    assert arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True, kfs_sha256=h)).status_code == 422  # no key
+    b = _body(kfs_acknowledged=True, kfs_sha256=h, idempotency_key="same-session-01")
+    r1, r2 = arjun.post("/api/checkout/accept", json=b).json(), arjun.post("/api/checkout/accept", json=b).json()
+    assert r1["loan_id"] == r2["loan_id"] and r2["idempotent_replay"] and len(db.open_consumer_loans(U)) == 1
+
+
+def test_mandate_failure_creates_no_loan(arjun):
+    h = arjun.post("/api/checkout/evaluate", json=_body()).json()["offer"]["kfs_sha256"]
+    r = arjun.post("/api/checkout/accept", json=_body(kfs_acknowledged=True, kfs_sha256=h, idempotency_key="mandate-fail-1",
+                                                      simulate_mandate_failure=True))
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "MANDATE_FAILED" and db.open_consumer_loans(U) == []
+
+
+def test_bureau_obligations_feed_foir():
+    p = ce.profile_for(U)
+    base = ce.evaluate_profile(p, 4800, "Electricity Bill", 12000, [], TODAY)
+    heavy = ce.evaluate_profile(p, 4800, "Electricity Bill", 12000, [], TODAY,
+                                bureau={"available": True, "existing_emi_inr": 15000})
+    f0 = next(c for c in base["checks"] if c["id"] == "foir")
+    f1 = next(c for c in heavy["checks"] if c["id"] == "foir")
+    assert "not available in demo" in f0["check"] and f1["value"] > f0["value"] and not f1["pass"]
+    assert heavy["decision"] == "DECLINED"
+
+
+def test_salary_detection_fallback():
+    df = ce.get_transactions(U).copy()
+    me = ce.PERSONAS[U]["upi"]
+    df.loc[df["payer"].str.contains("payroll"), "payer"] = "acme.corp@hdfcbank"  # employer handle without 'payroll'
+    p = ce.build_profile(df, me, ce.bill_ledger(U))
+    assert p["salary_credits"] >= 2 and p["avg_salary"] > 40000 and "recurring monthly credit" in p["salary_source"]

@@ -23,13 +23,17 @@ def _safe_ratio(num: float, den: float, default: float) -> float:
 MAX_VOLATILITY = 3.0
 
 
-def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAYS) -> dict[str, float]:
+def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAYS, refunds_inr: float = 0.0,
+                         as_of=None) -> dict[str, float]:
     """Cash-flow features from a merchant's inflow transactions (columns ts, payer, amount) and daily settlements.
 
     Every ratio is guarded, so the output never contains NaN or inf, even for zero or one transaction.
     """
     amounts = inflow["amount"].astype(float) if len(inflow) else pd.Series(dtype=float)
-    total = float(amounts.sum()) if len(amounts) else 0.0
+    total = max(0.0, (float(amounts.sum()) if len(amounts) else 0.0) - refunds_inr)  # refunds/chargebacks netted
+    as_of = as_of or END_DATE
+    first = inflow["ts"].min().date() if len(inflow) else as_of
+    history_days = int(min(days, max(0, (as_of - first).days + 1)))
     n = int(len(inflow))
     daily_vals = pd.Series(np.nan_to_num(np.asarray(daily.values, dtype=float), nan=0.0, posinf=0.0, neginf=0.0),
                            index=pd.to_datetime(daily.index))
@@ -66,7 +70,9 @@ def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAY
     cashflow_volatility_index = min(MAX_VOLATILITY, _safe_ratio(dstd, dmean, MAX_VOLATILITY))
 
     return {
-        "monthly_gmv": round(total / days * 30, 2),
+        # a younger merchant's monthly GMV is measured over its own history, not diluted over 90 days
+        "monthly_gmv": round(total / max(history_days, 1) * 30, 2) if history_days < days else round(total / days * 30, 2),
+        "history_days": history_days,
         "gmv_90d": round(total, 2),
         "txn_count_90d": n,
         "unique_payers": int(payer_counts.size),
@@ -82,10 +88,20 @@ def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAY
 
 
 @lru_cache(maxsize=8)
-def compute_features(persona_id: str) -> dict[str, float]:
+def compute_features(persona_id: str, outage_dates: tuple = ()) -> dict[str, float]:
+    """Same data hygiene as the Flex replay (collections_engine.clean_daily): refunds/chargebacks/reversals netted,
+    outage days dropped (missing, not zero)."""
+    import collections_engine
     df = get_transactions(persona_id)
     upi = PERSONAS[persona_id]["upi"]
-    return features_from_inflow(df[df["payee"] == upi], daily_settlements(persona_id))
+    kind = df["kind"] if "kind" in df.columns else pd.Series("inflow", index=df.index)
+    rev = collections_engine.REVERSAL_KINDS
+    inflow = df[(df["payee"] == upi) & ~kind.isin(rev)]
+    refunds = float(df[(df["payer"] == upi) & kind.isin(rev)]["amount"].sum())
+    days = list(daily_settlements(persona_id).index)
+    clean, _ = collections_engine.clean_daily(df, upi, days, outage_dates)
+    daily = pd.Series([a for _, a in clean], index=[d for d, _ in clean])
+    return features_from_inflow(inflow, daily, refunds_inr=refunds)
 
 
 @lru_cache(maxsize=8)

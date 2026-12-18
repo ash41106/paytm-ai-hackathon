@@ -88,6 +88,10 @@ export interface Scorecard {
   pd_bands: { band: string; min_score: number; limit_share_pct: number; pd_at_floor_pct: number | null }[]
   model_version: string
   train_auc: number
+  holdout_auc: number
+  auc_label: string
+  pd_calibrated: number
+  pd_calibration_mult: number
   explainer: string
 }
 
@@ -280,7 +284,7 @@ export interface FlexSim {
   }
 }
 
-export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'REJECTED_FRAUD' | 'PENDING_REVIEW' | 'DECLINED_SCORE'
+export type Decision = 'AUTO_APPROVED' | 'APPROVED_FLEX_EDI' | 'APPROVED_STARTER' | 'REJECTED_FRAUD' | 'PENDING_REVIEW' | 'DECLINED_BUREAU' | 'DECLINED_KYC' | 'DECLINED_SCORE'
   | 'DECLINED_THIN_FILE' | 'DECLINED_LOW_GMV'
 
 export interface Analysis {
@@ -292,6 +296,9 @@ export interface Analysis {
   fraud: FraudSummary
   scorecard: Scorecard
   decision: Decision
+  /** "Eligible with partner NBFCs (indicative)": the lender's own decision at KFS acceptance is final */
+  decision_basis: string | null
+  data_sources: string[]
   approved_limit: number
   /** null unless approved */
   base_apr_pct: number | null
@@ -391,6 +398,7 @@ export interface CheckoutOffer {
   installments: CheckoutInstallment[]
   cash_flows: { date: string; amount: number }[]
   kfs_summary: Record<string, string | number>
+  kfs_sha256: string
 }
 export interface CheckoutCheck {
   id: 'salary_stability' | 'bill_discipline' | 'category_line' | 'exposure_cap' | 'foir'
@@ -463,6 +471,9 @@ export interface CheckoutPreapproved {
 export interface CheckoutAcceptResult {
   status: 'SANCTIONED'
   loan_id: string
+  mandate?: { type: string; status: string; max_debit_inr: number; debit_dates: string[] }
+  cic_reporting?: string
+  kfs_sha256?: string
   decision_id: string
   idempotent_replay: boolean
   credit_amount_inr: number

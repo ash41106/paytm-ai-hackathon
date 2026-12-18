@@ -77,7 +77,9 @@ c, r = call("POST", "/api/checkout/evaluate", {"user_id": "consumer_arjun", "mer
 check("checkout no shortfall -> NOT_NEEDED", c == 200 and r["decision"] == "NOT_NEEDED")
 b = {"user_id": "consumer_arjun", "merchant_category": "Electricity Bill", "checkout_amount": 12000}
 check("checkout accept w/o KFS ack -> 422", call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": False})[0] == 422)
-c, r = call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": True}); check("checkout accept", c == 200 and r["loan_id"].startswith("CHK-"), f"{r.get('loan_id')} cooling-off to {r.get('cooling_off_ends')}")
+kh = call("POST", "/api/checkout/evaluate", b)[1]["offer"]["kfs_sha256"]
+check("checkout accept with wrong KFS hash -> 409", call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": True, "kfs_sha256": "a" * 64, "idempotency_key": "smoke-bad-0001"})[0] == 409)
+c, r = call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": True, "kfs_sha256": kh, "idempotency_key": "smoke-ok-0001"}); check("checkout accept (KFS-bound, mandate)", c == 200 and r["loan_id"].startswith("CHK-") and r["mandate"]["status"].startswith("REGISTERED"), f"{r.get('loan_id')} cooling-off to {r.get('cooling_off_ends')}")
 c, r = call("POST", "/api/checkout/evaluate", {"user_id": "consumer_arjun", "merchant_category": "Flight Booking", "checkout_amount": 15500})
 check("checkout 2nd loan sees exposure", c == 200 and r["signals"]["existing_monthly_emi"] > 0, f"{r['decision']} counter={(r.get('counter_offer') or {}).get('type')}")
 two_officer("/api/checkout/reset", {"user_id": "consumer_arjun"})

@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import bureau_stub
 import checkout_engine
 import collections_engine
 import database as db
@@ -26,7 +27,7 @@ from feature_engine import compute_features
 from forecast_engine import forecast_14d
 import forecast_engine
 from fraud_graph import analyze_fraud
-from scorecard_ml import apr_for, counterfactuals, decide, get_scorecard
+from scorecard_ml import PD_CALIBRATION_MULT, apr_for, counterfactuals, decide, get_scorecard
 from security import (DEMO_PIN, DEMO_USERS, RateLimitMiddleware, SecurityHeadersMiddleware, check_owner, current_user,
                       issue_token, mask_upi, masked_profile, require_consent, require_role, require_staff, require_user,
                       tokenize)
@@ -113,7 +114,9 @@ class CheckoutRequest(Strict):
 
 class CheckoutAccept(CheckoutRequest):
     kfs_acknowledged: bool  # KFS read + 3-day cooling-off understood: mandatory
-    idempotency_key: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
+    idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,64}$")  # required: one per checkout session
+    kfs_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")             # the KFS the borrower was shown
+    simulate_mandate_failure: bool = False                              # demo: UPI-Autopay mandate declined
 
 
 class CheckoutReset(Strict):
@@ -137,19 +140,23 @@ class EconomicsRequest(Strict):
     bridge_share_pct: float = Field(10, ge=0, le=100)
     dlg_pct: float = Field(3, ge=0, le=5)  # RBI DLG cap 5%
     lgd_pct: float = Field(65, ge=0, le=100)
-    pd_multiplier: float = Field(2.5, gt=0, le=6)   # scorecard PDs × 2.5 until live vintages (synthetic training)
+    pd_multiplier: float = Field(PD_CALIBRATION_MULT, gt=0, le=6)   # scorecard PDs × 2.5 until live vintages (synthetic training)
     flex_loss_reduction_pct: float = Field(0, ge=0, le=60)  # no Flex credit in the base case
     cost_to_serve_inr: float = Field(500, ge=0, le=5000)
     fraud_graph_prevention_pct: float = Field(85, ge=0, le=100)  # illustrative section only
 
 
 # ---------------- core pipeline ----------------
-def underwrite_profile(feats: dict, fraud: dict) -> dict:
-    """Score + policy decision for any feature/fraud profile (pure; used by the API and the tests)."""
+def underwrite_profile(feats: dict, fraud: dict, bureau: dict | None = None, kyc: dict | None = None) -> dict:
+    """Score + policy decision for any feature/fraud profile (pure; used by the API and the tests).
+    `bureau` / `kyc` are plug-in inputs (stubs in the demo, see bureau_stub.py)."""
     res = get_scorecard().evaluate(feats, fraud)
-    d = decide(feats, fraud, res["score"])
+    bureau = bureau if bureau is not None else bureau_stub.bureau_pull("")
+    kyc = kyc if kyc is not None else bureau_stub.kyc_check("")
+    d = decide(feats, fraud, res["score"], bureau, kyc)
     return {"features": feats, "fraud": fraud, "score": res, "limit": d["limit"], "apr": d["apr"],
-            "decision": d["decision"], "rejection": d["rejection"]}
+            "decision": d["decision"], "rejection": d["rejection"], "bureau": bureau, "kyc": kyc,
+            "data_sources": bureau_stub.reason_lines(bureau, kyc) + [bureau_stub.aa_statement("")["source"]]}
 
 
 def _with_review(mid: str, fraud: dict) -> dict:
@@ -306,6 +313,9 @@ def analyze(merchant_id: MerchantId, user: Optional[dict] = Depends(current_user
         "fraud": fraud_public,
         "scorecard": sr,
         "decision": uw["decision"],
+        "decision_basis": ("Eligible with partner NBFCs (indicative): the lender's own credit decision at KFS acceptance is final."
+                           if uw["limit"] > 0 else None),
+        "data_sources": uw["data_sources"],
         "approved_limit": uw["limit"],
         "base_apr_pct": uw["apr"],
         "rejection": rejection,
@@ -573,14 +583,23 @@ def checkout_accept(body: CheckoutAccept, user: Optional[dict] = Depends(current
     consent = require_consent(body.user_id)
     if not body.kfs_acknowledged:
         raise HTTPException(status_code=422, detail="You must acknowledge the Key Fact Statement and the 3-day cooling-off period")
-    if body.idempotency_key and (prev := db.loan_by_idempotency_key(body.idempotency_key)):
+    if prev := db.loan_by_idempotency_key(body.idempotency_key):
         return _sanctioned(prev, "REPLAY", True)
+    # step 1 (simulated): UPI-Autopay mandate for the instalments, authorised with the UPI PIN. Declined -> no loan.
+    if body.simulate_mandate_failure:
+        db.append_audit("CHECKOUT_MANDATE_FAILED", mask_upi(PERSONAS[body.user_id]["upi"]), decision="NO_LOAN",
+                        consent_hash=consent["consent_hash"], details={"amount": body.checkout_amount, "category": body.merchant_category})
+        raise HTTPException(status_code=409, detail={"code": "MANDATE_FAILED", "message": "The UPI-Autopay mandate was not "
+                                                     "authorised, so no loan was created. Pay from your balance or retry."})
     holder: dict = {}
 
     def decide(open_loans):
         res = checkout_engine.evaluate(body.user_id, body.merchant_category, body.checkout_amount, open_loans, body.n_instalments)
         holder["res"] = res
         if not res["approved"]:
+            return None, res
+        if res["offer"]["kfs_sha256"] != body.kfs_sha256:
+            holder["kfs_changed"] = res["offer"]["kfs_sha256"]
             return None, res
         return checkout_engine.new_loan_record(res, res["offer"], consent["consent_hash"], body.idempotency_key), res
 
@@ -592,6 +611,9 @@ def checkout_accept(body: CheckoutAccept, user: Optional[dict] = Depends(current
             return _sanctioned(prev, "REPLAY", True)
         raise
     subject = mask_upi(PERSONAS[body.user_id]["upi"])
+    if rec is None and holder.get("kfs_changed"):
+        raise HTTPException(status_code=409, detail={"code": "KFS_CHANGED", "message": "The terms changed since you viewed the "
+                                                     "KFS. Please review the updated KFS.", "kfs_sha256": holder["kfs_changed"]})
     if rec is None:
         db.append_audit("CHECKOUT_CREDIT", subject, model_version=res["model_version"], decision=f"ACCEPT_{res['decision']}",
                         consent_hash=consent["consent_hash"], reason_codes=res["reasons"] or [res["message"] or ""],
@@ -603,8 +625,15 @@ def checkout_accept(body: CheckoutAccept, user: Optional[dict] = Depends(current
                           consent_hash=consent["consent_hash"],
                           reason_codes=["KFS acknowledged", "Cooling-off acknowledged", f"Lender: {checkout_engine.LENDER}"],
                           details={"loan_id": rec["loan_id"], "principal": rec["principal_inr"], "fee": rec["fee_inr"],
-                                   "apr_pct": rec["apr_pct"], "n_instalments": rec["n_instalments"]})
-    return _sanctioned(rec, did, False)
+                                   "apr_pct": rec["apr_pct"], "n_instalments": rec["n_instalments"], "kfs_sha256": body.kfs_sha256,
+                                   "mandate": "UPI-Autopay REGISTERED (simulated)", "cic_reporting": "lender reports monthly"})
+    out = _sanctioned(rec, did, False)
+    out["mandate"] = {"type": "UPI-Autopay", "status": "REGISTERED (simulated)",
+                      "max_debit_inr": max((i["amount"] for i in rec["schedule"][1:]), default=0.0),
+                      "debit_dates": [i["due"] for i in rec["schedule"][1:]]}
+    out["cic_reporting"] = "Reported to the credit bureaus monthly by the lender"
+    out["kfs_sha256"] = body.kfs_sha256
+    return out
 
 
 @app.post("/api/checkout/reset")
@@ -824,6 +853,11 @@ def risk_review_resolve(case_id: int, body: ReviewResolve, user: dict = Depends(
     db.append_audit("FRAUD_REVIEW_RESOLVED", res["subject"], model_version="review-queue-v1", decision=body.outcome,
                     reason_codes=[body.note], details={"case_id": case_id, "reviewer": user["sub"], **approvals})
     return res
+
+
+@app.get("/api/risk/model-card")
+def model_card(user: dict = Depends(require_staff)):
+    return get_scorecard().model_card()
 
 
 @app.get("/api/risk/audit-logs")
