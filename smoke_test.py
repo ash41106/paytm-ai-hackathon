@@ -1,4 +1,4 @@
-"""End-to-end API smoke test: python smoke_test.py (backend must be running on :8000)."""
+"""End-to-end API smoke test: python smoke_test.py (backend on :8000, or set PULSE_API)."""
 import json, sys, urllib.request, urllib.error
 import os
 B = os.environ.get("PULSE_API", "http://localhost:8000")
@@ -31,9 +31,22 @@ c, r = call("POST", "/api/flex-edi/simulate", {"merchant_id": "electronics_priya
 c, r = call("GET", "/api/kfs/kirana_ramesh/hero_fincorp?flex_pct=8"); check("kfs get", c == 200, r.get("kfs_id", r))
 c, r = call("POST", "/api/kfs/accept", {"merchant_id": "kirana_ramesh", "lender_id": "aditya_birla", "flex_pct": 8, "cooling_off_acknowledged": True}); check("kfs accept", c == 200, r.get("message"))
 c, r = call("POST", "/api/kfs/accept", {"merchant_id": "kirana_ramesh", "lender_id": "aditya_birla", "flex_pct": 8, "cooling_off_acknowledged": False}); check("kfs accept w/o cooling-off -> 422", c == 422)
+call("POST", "/api/checkout/reset", {"user_id": "consumer_arjun"})
+c, r = call("GET", "/api/checkout/preapproved?user_id=consumer_arjun")
+check("checkout pre-approved line", c == 200 and r["pre_approved"], f"line={r.get('credit_line_inr')} balance={r.get('available_balance')}")
 for cat, amt in [("Electricity Bill", 12000), ("Flight Booking", 15500), ("Hospital", 20000)]:
     c, r = call("POST", "/api/checkout/evaluate", {"user_id": "consumer_arjun", "merchant_category": cat, "checkout_amount": amt})
-    check(f"checkout {cat}", c == 200 and r["latency_ms"] < 150, f"{r['decision']} latency={r['latency_ms']}ms")
+    o = r.get("offer") or {}
+    check(f"checkout {cat}", c == 200 and r["decision"] == "APPROVED" and r["latency_ms"] < 150
+          and o["installments"][0]["amount"] <= r["available_balance"], f"{r['decision']} {o.get('headline')} latency={r['latency_ms']}ms")
+c, r = call("POST", "/api/checkout/evaluate", {"user_id": "consumer_arjun", "merchant_category": "Electricity Bill", "checkout_amount": 1850})
+check("checkout no shortfall -> NOT_NEEDED", c == 200 and r["decision"] == "NOT_NEEDED")
+b = {"user_id": "consumer_arjun", "merchant_category": "Electricity Bill", "checkout_amount": 12000}
+check("checkout accept w/o KFS ack -> 422", call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": False})[0] == 422)
+c, r = call("POST", "/api/checkout/accept", {**b, "kfs_acknowledged": True}); check("checkout accept", c == 200 and r["loan_id"].startswith("CHK-"), f"{r.get('loan_id')} cooling-off to {r.get('cooling_off_ends')}")
+c, r = call("POST", "/api/checkout/evaluate", {"user_id": "consumer_arjun", "merchant_category": "Flight Booking", "checkout_amount": 15500})
+check("checkout 2nd loan sees exposure", c == 200 and r["signals"]["existing_monthly_emi"] > 0, f"{r['decision']} counter={(r.get('counter_offer') or {}).get('type')}")
+call("POST", "/api/checkout/reset", {"user_id": "consumer_arjun"})
 c, r = call("POST", "/api/economics/simulate", {"active_soundbox_merchants": 3000000, "eligible_pct": 35, "offer_conversion_pct": 12, "avg_loan_ticket_inr": 75000, "flex_edi_npa_reduction_bps": 180, "fraud_graph_prevention_pct": 85})
 check("economics", c == 200, str(r.get("kpis", {}).get("annual_net_revenue_cr")) + " Cr")
 check("economics negative -> 422", call("POST", "/api/economics/simulate", {"avg_loan_ticket_inr": -5})[0] == 422)

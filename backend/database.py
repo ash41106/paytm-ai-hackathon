@@ -55,6 +55,25 @@ def init_db() -> None:
             prev_hash TEXT NOT NULL,
             row_hash TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS consumer_loans (
+            loan_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            merchant_category TEXT NOT NULL,
+            bill_amount_inr REAL NOT NULL,
+            upfront_inr REAL NOT NULL,
+            principal_inr REAL NOT NULL,
+            fee_inr REAL NOT NULL,
+            apr_pct REAL NOT NULL,
+            monthly_emi_inr REAL NOT NULL,
+            n_instalments INTEGER NOT NULL,
+            schedule TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('ACTIVE','CLOSED','CANCELLED')),
+            idempotency_key TEXT UNIQUE,
+            consent_hash TEXT,
+            created_at TEXT NOT NULL,
+            cooling_off_ends TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_consumer_loans_user ON consumer_loans(user_id, status);
         -- the audit trail is append-only: block UPDATE and DELETE at the database level
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_logs
             BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
@@ -186,3 +205,60 @@ def list_audit(limit: int = 100) -> list[dict[str, Any]]:
         d["details"] = json.loads(d["details"] or "{}")
         out.append(d)
     return out
+
+
+# ---------------- Consumer checkout-credit ledger (exposure tracking) ----------------
+def _loan_row(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    d["schedule"] = json.loads(d["schedule"])
+    return d
+
+
+def open_consumer_loans(user_id: str) -> list[dict[str, Any]]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM consumer_loans WHERE user_id=? AND status='ACTIVE' ORDER BY created_at",
+                         (user_id,)).fetchall()
+    return [_loan_row(r) for r in rows]
+
+
+def loan_by_idempotency_key(key: str) -> dict[str, Any] | None:
+    with _conn() as c:
+        r = c.execute("SELECT * FROM consumer_loans WHERE idempotency_key=?", (key,)).fetchone()
+    return _loan_row(r) if r else None
+
+
+def sanction_consumer_loan(user_id: str, decide_fn) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Atomically re-decide against the CURRENT open loans and insert the loan if still approved.
+
+    `decide_fn(open_loans) -> (loan_record | None, decision)`. The process lock plus BEGIN IMMEDIATE serialise
+    concurrent accepts, so two requests can never both consume the same headroom on the credit line."""
+    with _lock:
+        c = _conn()
+        c.isolation_level = None  # explicit transaction control
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute("SELECT * FROM consumer_loans WHERE user_id=? AND status='ACTIVE' ORDER BY created_at",
+                             (user_id,)).fetchall()
+            rec, decision = decide_fn([_loan_row(r) for r in rows])
+            if rec is not None:
+                c.execute("INSERT INTO consumer_loans(loan_id,user_id,merchant_category,bill_amount_inr,upfront_inr,principal_inr,"
+                          "fee_inr,apr_pct,monthly_emi_inr,n_instalments,schedule,status,idempotency_key,consent_hash,created_at,"
+                          "cooling_off_ends) VALUES (?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?,?,?,?)",
+                          (rec["loan_id"], user_id, rec["merchant_category"], rec["bill_amount_inr"], rec["upfront_inr"],
+                           rec["principal_inr"], rec["fee_inr"], rec["apr_pct"], rec["monthly_emi_inr"], rec["n_instalments"],
+                           json.dumps(rec["schedule"]), rec.get("idempotency_key"), rec.get("consent_hash"),
+                           _now().isoformat(), rec["cooling_off_ends"]))
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
+        finally:
+            c.close()
+    return rec, decision
+
+
+def reset_consumer_loans(user_id: str) -> int:
+    """Demo reset: removes the user's checkout loans (the audit trail is untouched and records the reset)."""
+    with _lock, _conn() as c:
+        n = c.execute("DELETE FROM consumer_loans WHERE user_id=?", (user_id,)).rowcount
+    return n

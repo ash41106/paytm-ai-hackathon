@@ -224,6 +224,47 @@ export interface Kfs {
 export interface KfsAcceptResult { status: string; decision_id: string; kfs_id: string; message: string; cooling_off_ends: string }
 
 export type CheckoutCategory = 'Electricity Bill' | 'Flight Booking' | 'Hospital'
+export interface CheckoutInstallment { n: number; due: string; amount: number; note: string }
+export interface CheckoutOffer {
+  product: string
+  n_instalments: number
+  lender: string
+  bill_amount_inr: number
+  upfront_today_inr: number
+  credit_amount_inr: number
+  processing_fee_inr: number
+  interest_inr: number
+  apr_pct: number
+  total_payable_inr: number
+  total_cost_of_credit_inr: number
+  monthly_emi_inr: number
+  headline: string
+  installments: CheckoutInstallment[]
+  cash_flows: { date: string; amount: number }[]
+  kfs_summary: Record<string, string | number>
+}
+export interface CheckoutCheck {
+  id: 'salary_stability' | 'bill_discipline' | 'category_line' | 'exposure_cap' | 'foir'
+  check: string
+  pass: boolean
+  value: number
+  threshold: number
+  reason: string
+  hard: boolean
+}
+export interface CheckoutExposure {
+  open_loans: number
+  outstanding_principal_inr: number
+  existing_monthly_emi_inr: number
+  upfront_paid_inr: number
+}
+export interface CheckoutCounterOffer {
+  type: 'LONGER_SPLIT' | 'SMALLER_AMOUNT'
+  n_instalments: number
+  offer: CheckoutOffer | null
+  max_credit_inr?: number
+  message: string
+}
 export interface CheckoutResult {
   user_id: string
   merchant_category: CheckoutCategory
@@ -232,27 +273,56 @@ export interface CheckoutResult {
   available_balance: number
   shortfall_inr: number
   approved: boolean
-  decision: 'APPROVED' | 'DECLINED'
-  checks: { check: string; pass: boolean; value: number }[]
+  decision: 'APPROVED' | 'DECLINED' | 'NOT_NEEDED'
+  moment: { user_segment: string; trigger: string; shortfall_inr: number; pre_approved_line_inr: number; line_available_inr: number }
+  exposure: CheckoutExposure & { credit_line_inr: number; line_available_inr: number }
+  checks: CheckoutCheck[]
+  reasons: string[]
   signals: {
     avg_monthly_salary: number
     salary_credits_90d: number
+    salary_day: number
     avg_monthly_spend: number
     monthly_disposable: number
+    existing_monthly_emi: number
     inflow_stability_index: number
     affordability_ratio: number
-  }
-  offer: null | {
-    product: string
-    lender: string
-    interest_rate_pct: number
-    convenience_fee_inr: number
-    apr_pct: number
-    total_payable_inr: number
-    installments: { n: number; due: string; amount: number; note: string }[]
-    kfs_summary: Record<string, string | number>
-  }
+    bill_pay_on_time_ratio: number
+  } | Record<string, never>
+  offer: CheckoutOffer | null
+  counter_offer: CheckoutCounterOffer | null
+  max_eligible_inr: number
+  message: string | null
+  model_version: string
   latency_ms: number
+}
+export interface CheckoutPreapproved {
+  user_id: string
+  segment: string
+  name: string
+  available_balance: number
+  pre_approved: boolean
+  credit_line_inr: number
+  line_available_inr: number
+  exposure: CheckoutExposure
+  next_salary_date: string
+  avg_monthly_salary: number
+  bill_pay_on_time_ratio: number
+  open_loans: { loan_id: string; merchant_category: string; principal_inr: number; monthly_emi_inr: number; n_instalments: number; cooling_off_ends: string; created_at: string }[]
+  latency_ms: number
+}
+export interface CheckoutAcceptResult {
+  status: 'SANCTIONED'
+  loan_id: string
+  decision_id: string
+  idempotent_replay: boolean
+  credit_amount_inr: number
+  upfront_today_inr: number
+  fee_inr: number
+  apr_pct: number
+  schedule: CheckoutInstallment[]
+  cooling_off_ends: string
+  message: string
 }
 
 export interface EconomicsInput {

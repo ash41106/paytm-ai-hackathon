@@ -56,7 +56,7 @@ flowchart LR
 | **Ramesh**, Gurugram kirana | ₹1.66L/mo GMV, 73% of sales from repeat customers, 88/90 days | Score **779** → auto-approved **₹60,000** |
 | **Priya**, Jaipur electronics | ₹2.8L/mo, 2.2× festive spike then -40% | Score **668** → ₹65K Flex-EDI: **7 fixed bounces → 0** |
 | **Vikram**, Noida "trader" | ₹3.2L/mo, 58% from a 5-handle loop | Fraud **85/100**, **36 loops**, **-113 pts** → rejected |
-| **Arjun**, Bengaluru salaried | ₹55k salary, ₹4,800 balance | "Pay in 3" approved in **<1 ms** server time |
+| **Arjun**, Bengaluru salaried | ₹55k salary, ₹4,800 balance | Shortfall detected at checkout → pre-approved "Pay in 3" appears by itself in ~2–5 ms: only the shortfall is financed, ₹fee · all-in APR (XIRR) shown, KFS + cooling-off acknowledged, loan sanctioned |
 
 ## 3-minute judge demo
 1. **Ramesh**: ₹60K pre-approved card → move the Flex-EDI slider → **View KFS & Accept** → tick cooling-off → sanctioned.
@@ -77,6 +77,6 @@ flowchart LR
 ## API
 `GET /api/health` · `GET /api/personas` · `GET /api/consent/{id}` · `POST /api/consent/toggle` ·
 `GET /api/merchant/{id}/analyze` · `POST /api/flex-edi/simulate` · `GET /api/kfs/{merchant}/{lender}` · `POST /api/kfs/accept` ·
-`POST /api/checkout/evaluate` · `POST /api/economics/simulate` · `GET /api/risk/fraud-graph?merchant_id=` · `GET /api/risk/audit-logs`
+`GET /api/checkout/preapproved` · `POST /api/checkout/evaluate` · `POST /api/checkout/accept` · `POST /api/checkout/reset` · `POST /api/economics/simulate` · `GET /api/risk/fraud-graph?merchant_id=` · `GET /api/risk/audit-logs`
 
 > Lender names are used to illustrate a multi-lender menu. All lender terms, registration numbers and grievance contacts are **simulated**.

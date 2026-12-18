@@ -1,5 +1,5 @@
 import type {
-  Analysis, AuditResponse, CheckoutCategory, CheckoutResult, ConsentStatus, Economics, EconomicsInput,
+  Analysis, AuditResponse, CheckoutAcceptResult, CheckoutCategory, CheckoutPreapproved, CheckoutResult, ConsentStatus, Economics, EconomicsInput,
   FlexSim, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
 } from './types'
 
@@ -51,8 +51,13 @@ export const api = {
     request<Kfs>('GET', `/api/kfs/${id}/${lender}?flex_pct=${flex_pct}`),
   acceptKfs: (merchant_id: MerchantId, lender_id: LenderId, flex_pct: number, cooling_off_acknowledged: boolean) =>
     request<KfsAcceptResult>('POST', '/api/kfs/accept', { merchant_id, lender_id, flex_pct, cooling_off_acknowledged }),
-  checkout: (merchant_category: CheckoutCategory, checkout_amount: number) =>
-    request<CheckoutResult>('POST', '/api/checkout/evaluate', { user_id: 'consumer_arjun', merchant_category, checkout_amount }),
+  checkoutPreapproved: () => request<CheckoutPreapproved>('GET', '/api/checkout/preapproved?user_id=consumer_arjun'),
+  checkout: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments = 3) =>
+    request<CheckoutResult>('POST', '/api/checkout/evaluate', { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments }),
+  checkoutAccept: (merchant_category: CheckoutCategory, checkout_amount: number, n_instalments: number, kfs_acknowledged: boolean, idempotency_key: string) =>
+    request<CheckoutAcceptResult>('POST', '/api/checkout/accept',
+      { user_id: 'consumer_arjun', merchant_category, checkout_amount, n_instalments, kfs_acknowledged, idempotency_key }),
+  checkoutReset: () => request<{ user_id: string; loans_removed: number }>('POST', '/api/checkout/reset', { user_id: 'consumer_arjun' }),
   economics: (input: EconomicsInput) => request<Economics>('POST', '/api/economics/simulate', input),
   fraudGraph: (id: MerchantId) => request<FraudGraph>('GET', `/api/risk/fraud-graph?merchant_id=${id}`),
   auditLogs: () => request<AuditResponse>('GET', '/api/risk/audit-logs?limit=60'),

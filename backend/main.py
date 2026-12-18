@@ -1,6 +1,7 @@
 """Paytm PulseCredit: FastAPI entrypoint."""
 from __future__ import annotations
 
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
@@ -72,10 +73,23 @@ class KfsAccept(Strict):
     cooling_off_acknowledged: bool
 
 
+ConsumerId = Literal["consumer_arjun"]
+
+
 class CheckoutRequest(Strict):
-    user_id: Literal["consumer_arjun"]
+    user_id: ConsumerId
     merchant_category: Literal["Electricity Bill", "Flight Booking", "Hospital"]
     checkout_amount: float = Field(..., gt=0, le=200000)
+    n_instalments: int = Field(checkout_engine.DEFAULT_SPLIT, ge=3, le=checkout_engine.MAX_SPLIT)
+
+
+class CheckoutAccept(CheckoutRequest):
+    kfs_acknowledged: bool  # KFS read + 3-day cooling-off understood: mandatory
+    idempotency_key: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
+
+
+class CheckoutReset(Strict):
+    user_id: ConsumerId
 
 
 class EconomicsRequest(Strict):
@@ -229,15 +243,79 @@ def kfs_accept(body: KfsAccept):
             "cooling_off_ends": kfs["first_due_date"]}
 
 
+@app.get("/api/checkout/preapproved")
+def checkout_preapproved(user_id: ConsumerId):
+    """The pre-approved line the checkout fetches by itself when it opens (no 'apply' step)."""
+    require_consent(user_id)
+    return checkout_engine.pre_approved(user_id, db.open_consumer_loans(user_id))
+
+
 @app.post("/api/checkout/evaluate")
 def checkout_evaluate(body: CheckoutRequest):
     consent = require_consent(body.user_id)
-    res = checkout_engine.evaluate(body.user_id, body.merchant_category, body.checkout_amount)
-    db.append_audit("CHECKOUT_CREDIT", mask_upi(PERSONAS[body.user_id]["upi"]), model_version="checkout-affordability-v1.0",
+    res = checkout_engine.evaluate(body.user_id, body.merchant_category, body.checkout_amount,
+                                   db.open_consumer_loans(body.user_id), body.n_instalments)
+    db.append_audit("CHECKOUT_CREDIT", mask_upi(PERSONAS[body.user_id]["upi"]), model_version=res["model_version"],
                     decision=res["decision"], consent_hash=consent["consent_hash"],
-                    reason_codes=[c["check"] for c in res["checks"] if not c["pass"]] or ["All affordability checks passed"],
-                    details={"amount": body.checkout_amount, "category": body.merchant_category, "latency_ms": res["latency_ms"]})
+                    reason_codes=res["reasons"] or ([res["message"]] if res["message"] else ["All affordability checks passed"]),
+                    details={"amount": body.checkout_amount, "category": body.merchant_category, "latency_ms": res["latency_ms"],
+                             "apr_pct": (res["offer"] or {}).get("apr_pct")})
     return res
+
+
+def _sanctioned(loan: dict, decision_id: str, replay: bool) -> dict:
+    return {"status": "SANCTIONED", "loan_id": loan["loan_id"], "decision_id": decision_id, "idempotent_replay": replay,
+            "credit_amount_inr": loan["principal_inr"], "upfront_today_inr": loan["upfront_inr"], "fee_inr": loan["fee_inr"],
+            "apr_pct": loan["apr_pct"], "schedule": loan["schedule"], "cooling_off_ends": loan["cooling_off_ends"],
+            "message": f"Bill of ₹{loan['bill_amount_inr']:,.0f} paid in full: ₹{loan['upfront_inr']:,.2f} from your balance, "
+                       f"₹{loan['principal_inr']:,.2f} by {checkout_engine.LENDER.split(' (')[0]} directly to the biller."}
+
+
+@app.post("/api/checkout/accept")
+def checkout_accept(body: CheckoutAccept):
+    consent = require_consent(body.user_id)
+    if not body.kfs_acknowledged:
+        raise HTTPException(status_code=422, detail="You must acknowledge the Key Fact Statement and the 3-day cooling-off period")
+    if body.idempotency_key and (prev := db.loan_by_idempotency_key(body.idempotency_key)):
+        return _sanctioned(prev, "REPLAY", True)
+    holder: dict = {}
+
+    def decide(open_loans):
+        res = checkout_engine.evaluate(body.user_id, body.merchant_category, body.checkout_amount, open_loans, body.n_instalments)
+        holder["res"] = res
+        if not res["approved"]:
+            return None, res
+        return checkout_engine.new_loan_record(res, res["offer"], consent["consent_hash"], body.idempotency_key), res
+
+    try:
+        rec, res = db.sanction_consumer_loan(body.user_id, decide)
+    except sqlite3.IntegrityError:  # the same idempotency key raced in: return the first loan
+        prev = db.loan_by_idempotency_key(body.idempotency_key or "")
+        if prev:
+            return _sanctioned(prev, "REPLAY", True)
+        raise
+    subject = mask_upi(PERSONAS[body.user_id]["upi"])
+    if rec is None:
+        db.append_audit("CHECKOUT_CREDIT", subject, model_version=res["model_version"], decision=f"ACCEPT_{res['decision']}",
+                        consent_hash=consent["consent_hash"], reason_codes=res["reasons"] or [res["message"] or ""],
+                        details={"amount": body.checkout_amount, "category": body.merchant_category})
+        raise HTTPException(status_code=409, detail={
+            "code": res["decision"], "message": res["message"] or "Not approved: " + "; ".join(res["reasons"]),
+            "reasons": res["reasons"], "counter_offer": res["counter_offer"]})
+    did = db.append_audit("CHECKOUT_CREDIT_SANCTIONED", subject, model_version=res["model_version"], decision="LOAN_SANCTIONED",
+                          consent_hash=consent["consent_hash"],
+                          reason_codes=["KFS acknowledged", "Cooling-off acknowledged", f"Lender: {checkout_engine.LENDER}"],
+                          details={"loan_id": rec["loan_id"], "principal": rec["principal_inr"], "fee": rec["fee_inr"],
+                                   "apr_pct": rec["apr_pct"], "n_instalments": rec["n_instalments"]})
+    return _sanctioned(rec, did, False)
+
+
+@app.post("/api/checkout/reset")
+def checkout_reset(body: CheckoutReset):
+    """Demo reset: closes the user's checkout loans so the demo is repeatable (the reset itself is audited)."""
+    n = db.reset_consumer_loans(body.user_id)
+    db.append_audit("CHECKOUT_DEMO_RESET", mask_upi(PERSONAS[body.user_id]["upi"]), details={"loans_removed": n})
+    return {"user_id": body.user_id, "loans_removed": n}
 
 
 @app.post("/api/economics/simulate")

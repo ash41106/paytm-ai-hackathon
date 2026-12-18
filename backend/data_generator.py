@@ -46,6 +46,8 @@ PERSONAS: dict[str, dict[str, Any]] = {
         "upi": "arjun.mehta@paytm", "pan": "DKLPM3310Q", "mobile": "+919845098450",
         "soundbox_id": None, "tagline": "Moment-of-Need Consumer",
         "wallet_balance": 4800,
+        # biller -> due day of month (the generator pays each bill before its due date)
+        "bill_due_days": {"landlord.rent@okicici": 5, "bescom.bill@paytm": 10, "airtel.postpaid@paytm": 8},
     },
 }
 
@@ -214,6 +216,19 @@ def get_transactions(persona_id: str) -> pd.DataFrame:
     df = _GENERATORS[persona_id]()
     df["ts"] = pd.to_datetime(df["ts"])
     return df.sort_values("ts").reset_index(drop=True)
+
+
+def bill_ledger(persona_id: str) -> pd.DataFrame:
+    """Recurring bills of a consumer persona: biller, amount, due_date and paid_date (from the UPI debits)."""
+    due_days: dict[str, int] = PERSONAS[persona_id].get("bill_due_days", {})
+    df = get_transactions(persona_id)
+    me = PERSONAS[persona_id]["upi"]
+    paid = df[(df["payer"] == me) & (df["payee"].isin(list(due_days)))]
+    rows = []
+    for ts, payee, amt in zip(paid["ts"], paid["payee"], paid["amount"]):
+        d = ts.date()
+        rows.append((payee, float(amt), d.replace(day=due_days[payee]), d))
+    return pd.DataFrame(rows, columns=["biller", "amount", "due_date", "paid_date"])
 
 
 def daily_settlements(persona_id: str) -> pd.Series:

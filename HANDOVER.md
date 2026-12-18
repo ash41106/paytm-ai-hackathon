@@ -11,7 +11,7 @@
 | Area | Status |
 |---|---|
 | Spec / requirements | ✅ Final (section 2 is kept for reference) |
-| Backend (FastAPI, 11 modules) | ✅ Done and verified (22/22 API smoke checks pass) |
+| Backend (FastAPI, 11 modules) | ✅ Done and verified (27/27 API smoke checks pass) |
 | Frontend (React + Vite + TS, 4 tabs) | ✅ Done; `npm run build` gives 0 TS errors |
 | Browser E2E (all personas and tabs) | ✅ 0 console errors; personas render correctly, including on rapid switching |
 | README (Mermaid), start.bat, start.sh | ✅ Done |
@@ -43,10 +43,10 @@
 | `scorecard_ml.py` | XGBoost (monotone constraints) on 6,000 synthetic MSMEs. TreeSHAP gives points: `score = 660 − (22.5/ln2)·Δlog-odds`. Also the limit/APR policy and the counterfactual advisor |
 | `flex_edi_engine.py` | 30-day Fixed vs Flex replay: bounces, ₹236 fee, stress days, days to repay |
 | `kfs_engine.py` | 3 simulated NBFCs (Hero FinCorp / Aditya Birla / SMFG), neutral menu, full KFS JSON |
-| `checkout_engine.py` | Consumer "Pay in 3": salary stability, affordability, line limit, latency_ms |
+| `checkout_engine.py` | Consumer moment-of-need "Pay in N": NOT_NEEDED when the balance covers the bill; finances only the shortfall (day-0 part ≤ balance, rest auto-debited the day after salary); all-in APR = XIRR of the dated schedule incl. fee; 5 checks (salary stability, bill-pay discipline from due vs paid dates, category line, exposure cap on a ₹27.5k line, FOIR incl. existing EMIs); decline reasons + counter-offer (longer split / smaller amount) |
 | `unit_economics.py` | Paytm P&L: origination 2%, servicing 0.75%, NPA/fraud saved, retention LTV, ₹0 CAC; every assumption is returned |
 | `security.py` | Masking (UPI/PAN/mobile), HMAC tokenize, `require_role`, `require_consent`, rate limiter (100/min/IP), security headers |
-| `database.py` | SQLite `consent_ledger` (SHA-256 payload hash, expiry, revoke) and `audit_logs` (hash chain + triggers that block UPDATE/DELETE), `verify_chain()` |
+| `database.py` | SQLite `consumer_loans` (open checkout loans; atomic re-decide + insert under BEGIN IMMEDIATE, idempotency key), `consent_ledger` (SHA-256 payload hash, expiry, revoke) and `audit_logs` (hash chain + triggers that block UPDATE/DELETE), `verify_chain()` |
 | `pulsecredit.db` | Created at runtime. Delete it to reset the consent and audit state |
 
 ### Frontend `frontend/src/`
@@ -76,7 +76,10 @@
 | GET | `/api/merchant/{id}/analyze` | **consent required**. Full payload + audit log entry |
 | POST | `/api/flex-edi/simulate` | `flex_pct` 5–15, otherwise 422 |
 | GET / POST | `/api/kfs/{merchant}/{lender}`, `/api/kfs/accept` | accept requires `cooling_off_acknowledged=true` |
-| POST | `/api/checkout/evaluate` | `consumer_arjun` only; needs that user's consent |
+| GET | `/api/checkout/preapproved?user_id=` | consent required. Pre-approved line, free headroom, open loans, balance, latency (the UI calls it automatically) |
+| POST | `/api/checkout/evaluate` | `consumer_arjun` only; consent required. `{merchant_category, checkout_amount, n_instalments 3–6}` → APPROVED / DECLINED (+reasons, counter_offer) / NOT_NEEDED |
+| POST | `/api/checkout/accept` | consent required; `kfs_acknowledged=true` else 422; re-decides atomically against open loans (409 with reasons/counter-offer if no longer eligible); creates the loan, audit `CHECKOUT_CREDIT_SANCTIONED` with consent hash; optional `idempotency_key` |
+| POST | `/api/checkout/reset` | demo reset: removes the user's checkout loans (audited as `CHECKOUT_DEMO_RESET`) |
 | POST | `/api/economics/simulate` | strict ranges |
 | GET | `/api/risk/fraud-graph?merchant_id=` | **RISK_OFFICER** only |
 | GET | `/api/risk/audit-logs` | **RISK_OFFICER** only |
@@ -89,7 +92,7 @@
 | kirana_ramesh | 779 (PD 0.6%) | AUTO_APPROVED | ₹60,000 limit (750+ band, 38% of GMV, rounded down); default Flex 13% → expected ~89 days (max 180), 73% of sales from repeat customers (20% of customers), 88/90 days, crunch ₹6,800 in 5 days |
 | electronics_priya | 668 (PD 4.0%) | APPROVED_FLEX_EDI | ₹65,000 (640+ band, 24%); default Flex 9% → expected ~89 days; Fixed **7** bounces vs Flex **0**; stress days 10 vs 5 → +16.7% survival |
 | fraud_vikram | 303 (PD 96%) | REJECTED_FRAUD (graph flag AND score < 600 cut-off) | fraud 85/100, 36 loops, reciprocity 58%; no score tips, only the 90-day re-review path |
-| consumer_arjun | n/a | APPROVED (all 3 bills) | about 0.1–6ms server latency |
+| consumer_arjun | n/a | APPROVED (each of the 3 bills, from a fresh line) | balance ₹4,800 (persona data), line ₹27,500, disposable ₹20,503/mo, 9/9 bills on time. Electricity ₹12,000: ₹4,000 today + 2 × ₹4,060 → ₹120 fee · all-in APR ≈19.5% (XIRR; exact value depends on today vs next salary date). Flight ₹15,500 → ₹10,700 credit, ₹160.50 fee; Hospital ₹20,000 → ₹15,200 credit, ₹228 fee. After accepting Electricity, Flight is DECLINED on FOIR (56%) with a "Pay in 5" counter-offer; the line then blocks the Hospital bill (exposure cap). ₹1,850 bill → NOT_NEEDED. ~2–5 ms server latency (profile rebuilt per call) |
 | economics (defaults) | n/a | n/a | ≈ ₹98.6 Cr annual net revenue |
 
 ---
@@ -109,7 +112,7 @@
 - **PITCH.md**: the hackathon's official "8 guidelines" were not available, so the pitch uses 8 standard sections. Re-map it to the official template.
 - The bundle is about 780 KB (recharts). Code-split with `React.lazy` per tab if needed. It does not affect the demo.
 - The rate limiter and caches are in-memory (single process). For production use Redis and multiple workers.
-- Every `analyze` call writes an audit row (by design). Delete `backend/pulsecredit.db` to reset before a demo.
+- Every `analyze` call writes an audit row (by design). Delete `backend/pulsecredit.db` to reset before a demo. Checkout loans persist: use "Reset demo" on the Checkout tab (`POST /api/checkout/reset`) between demo runs.
 - Lender names are real companies used illustratively; their terms are simulated. Keep the "(simulated)" labels.
 - Possible next features: Account Aggregator / GST inputs, a model monitoring page (PSI drift), multi-language merchant UI (Hindi), a consent-expiry banner.
 
@@ -120,3 +123,4 @@
 |---|---|---|---|
 | 2026-12-18 | Claude | Wrote the handover from the requirements prompt | none |
 | 2026-12-18 | Claude | Built all phases 1–7. Calibrated the scorecard (PDO 22.5, base 660), fixed a persona race in the frontend (stale-response guard), RBAC panels locked for MERCHANT, verified via smoke test + headless E2E | none |
+| 2026-12-18 | Claude (F2 dev) | F2 round 2: XIRR APR, NOT_NEEDED, shortfall-only financing, consumer_loans exposure ledger, accept + KFS sheet, pre-approved auto-offer, decline reasons + counter-offers, bill due dates; 27 tests in `backend/tests/test_checkout.py` | see `qa/f2-checkout/dev_log.md` |

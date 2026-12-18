@@ -87,10 +87,13 @@ def require_consent(subject_id: str) -> dict:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """In-memory sliding-window limiter: `limit` requests per `window` seconds per client IP."""
 
+    instances: list["RateLimitMiddleware"] = []  # lets the test-suite clear the window between tests
+
     def __init__(self, app, limit: int = 100, window: float = 60.0):
         super().__init__(app)
         self.limit, self.window = limit, window
         self.hits: dict[str, deque] = defaultdict(deque)
+        RateLimitMiddleware.instances.append(self)
 
     async def dispatch(self, request: Request, call_next):
         if request.method == "OPTIONS":

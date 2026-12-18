@@ -1,107 +1,316 @@
-"""Moment-of-need consumer credit: a real-time salary/UPI inflow stability and affordability check."""
+"""Moment-of-need consumer credit ("Pay in 3" at checkout).
+
+Who: a salaried UPI user whose salary lands in the same account every month.
+Moment: a bill payment at checkout that would FAIL because the balance is short.
+
+Only the shortfall moment is financed. The user pays what they can today from their own balance (the day-0 part,
+always <= balance), the lender pays the rest to the biller, so the bill is paid in full today. The financed principal
+plus a one-time fee is auto-debited in equal parts on the day after the next salary credits. The all-in APR is the
+XIRR of that exact dated cash-flow schedule (RBI Digital Lending Directions: APR must include every fee).
+
+Every function that decides is pure (profile, balance, open loans and `today` are inputs) so tests can build other
+consumers programmatically. `profile_for()` / `preapproved()` read the persona data and the SQLite loan ledger.
+"""
 from __future__ import annotations
 
+import math
 import time
+import uuid
 from datetime import date, timedelta
-from functools import lru_cache
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
+import pandas as pd
 
-from data_generator import PERSONAS, get_transactions, DAYS
+from data_generator import DAYS, PERSONAS, bill_ledger, get_transactions
+
+MODEL_VERSION = "checkout-affordability-v2.0"
+LENDER = "Aditya Birla Finance Ltd. (simulated NBFC; Paytm acts as LSP)"
+GRIEVANCE = "Nodal grievance officer, Aditya Birla Finance (simulated): grievance@abfl.example · 1800-000-000 · RBI CMS if unresolved in 30 days"
 
 CATEGORY_RULES = {
     "Electricity Bill": {"priority": "Essential utility", "max_share_of_salary": 0.45},
     "Flight Booking": {"priority": "Urgent travel", "max_share_of_salary": 0.40},
-    "Hospital": {"priority": "Medical emergency — fast-track", "max_share_of_salary": 0.60},
+    "Hospital": {"priority": "Medical emergency, fast-track", "max_share_of_salary": 0.60},
 }
 
+LINE_SHARE_OF_SALARY = 0.50   # overall pre-approved line = 50% of monthly salary ...
+LINE_CAP_INR = 50_000         # ... capped at ₹50k across ALL open checkout loans
+FOIR_MAX = 0.40               # all checkout EMIs together <= 40% of monthly disposable income
+STABILITY_MIN = 0.85
+ON_TIME_MIN = 0.90
+FEE_RATE = 0.015              # one-time processing fee on the financed principal (incl. GST) ...
+FEE_CAP_INR = 299.0           # ... capped
+DEFAULT_SPLIT = 3             # today + 2 salary-linked auto-debits
+MAX_SPLIT = 6
+MIN_CREDIT_INR = 500.0
+COOLING_OFF_DAYS = 3
+PENAL_CHARGE_INR = 236.0      # flat, per overdue instalment, incl. GST; no penal interest, no compounding
 
-@lru_cache(maxsize=4)
-def _consumer_profile(user_id: str) -> dict[str, Any]:
-    df = get_transactions(user_id)
-    me = PERSONAS[user_id]["upi"]
-    inflow = df[df["payee"] == me]
+
+# ---------------- maths ----------------
+def xirr(flows: list[tuple[date, float]]) -> float:
+    """Annual effective rate r with sum(cf / (1+r)^(days/365)) = 0 (Excel XIRR convention). Bisection: robust."""
+    t0 = min(d for d, _ in flows)
+
+    def npv(r: float) -> float:
+        return sum(cf / (1 + r) ** ((d - t0).days / 365) for d, cf in flows)
+
+    lo, hi = -0.99, 100.0
+    f_lo = npv(lo)
+    if f_lo * npv(hi) > 0:
+        raise ValueError("XIRR has no root in (-99%, 10000%)")
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        f_mid = npv(mid)
+        if abs(f_mid) < 1e-9:
+            break
+        if (f_mid > 0) == (f_lo > 0):
+            lo, f_lo = mid, f_mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def debit_dates(today: date, salary_day: int, n: int) -> list[date]:
+    """n auto-debit dates: the day after each of the next n salary credits (strictly after today)."""
+    y, m = today.year, today.month
+    out: list[date] = []
+    while len(out) < n:
+        d = date(y, m, min(salary_day, 28)) + timedelta(days=1)
+        if d > today:
+            out.append(d)
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return out
+
+
+# ---------------- profile ----------------
+def build_profile(df: pd.DataFrame, upi: str, bills: pd.DataFrame, days: int = DAYS) -> dict[str, Any]:
+    """Pure: behavioural profile from UPI transactions and the bill ledger (due date vs paid date)."""
+    inflow = df[df["payee"] == upi]
     salary = inflow[inflow["payer"].str.contains("payroll")]
-    sal = salary["amount"].to_numpy()
-    out = df[df["payer"] == me]
-    bills = out[out["payee"].str.contains("bill|postpaid|rent")]
-    months = DAYS / 30
+    sal = salary["amount"].to_numpy(dtype=float)
+    out = df[df["payer"] == upi]
+    sal_days = salary["ts"].dt.day
+    salary_day = int(sal_days.mode().iloc[0]) if len(sal) else 1
+    on_time = int((bills["paid_date"] <= bills["due_date"]).sum()) if len(bills) else 0
+    months = days / 30
     return {
-        "salary_credits": len(sal),
+        "salary_credits": int(len(sal)),
+        "expected_salary_credits": int(round(months)),
         "avg_salary": float(sal.mean()) if len(sal) else 0.0,
-        "salary_cv": float(sal.std() / sal.mean()) if len(sal) > 1 else 1.0,
-        "salary_day_consistency": float((salary["ts"].dt.day == 1).mean()) if len(sal) else 0.0,
+        "salary_cv": float(sal.std() / sal.mean()) if len(sal) > 1 and sal.mean() else 1.0,
+        "salary_day": salary_day,
+        "salary_day_consistency": float((sal_days == salary_day).mean()) if len(sal) else 0.0,
         "avg_monthly_spend": float(out["amount"].sum() / months),
-        "bill_payments": int(len(bills)),
-        "bill_pay_on_time_ratio": 1.0,  # every synthetic bill is paid by day 5, before the due date
+        "bills_total": int(len(bills)),
+        "bills_on_time": on_time,
+        "bill_pay_on_time_ratio": on_time / len(bills) if len(bills) else 0.0,
     }
 
 
-def evaluate(user_id: str, merchant_category: str, checkout_amount: float) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    p = _consumer_profile(user_id)
+def profile_for(user_id: str) -> dict[str, Any]:
     persona = PERSONAS[user_id]
-    balance = float(persona.get("wallet_balance", 0))
-    rule = CATEGORY_RULES[merchant_category]
+    if persona.get("type") != "consumer":
+        raise KeyError(user_id)
+    return build_profile(get_transactions(user_id), persona["upi"], bill_ledger(user_id))
 
-    stability = float(np.clip(1 - p["salary_cv"], 0, 1) * 0.6 + p["salary_day_consistency"] * 0.25
-                      + min(1.0, p["salary_credits"] / 3) * 0.15)
+
+def stability_index(p: dict[str, Any]) -> float:
+    cover = min(1.0, p["salary_credits"] / max(1, p["expected_salary_credits"]))
+    return float(np.clip(1 - p["salary_cv"], 0, 1) * 0.6 + p["salary_day_consistency"] * 0.25 + cover * 0.15)
+
+
+def credit_line(p: dict[str, Any]) -> float:
+    return float(min(LINE_SHARE_OF_SALARY * p["avg_salary"], LINE_CAP_INR))
+
+
+def exposure(open_loans: list[dict[str, Any]]) -> dict[str, float]:
+    return {"open_loans": len(open_loans),
+            "outstanding_principal_inr": round(sum(l["principal_inr"] for l in open_loans), 2),
+            "existing_monthly_emi_inr": round(sum(l["monthly_emi_inr"] for l in open_loans), 2),
+            "upfront_paid_inr": round(sum(l["upfront_inr"] for l in open_loans), 2)}
+
+
+def available_balance(wallet_balance: float, open_loans: list[dict[str, Any]]) -> float:
+    """Balance after the day-0 parts already paid from it for open checkout loans."""
+    return round(max(0.0, wallet_balance - exposure(open_loans)["upfront_paid_inr"]), 2)
+
+
+# ---------------- offer ----------------
+def build_offer(amount: float, balance: float, n: int, today: date, salary_day: int) -> dict[str, Any]:
+    upfront = round(min(amount / n, balance), 2)          # day-0 part from own balance: never more than the balance
+    principal = round(amount - upfront, 2)                # lender pays this to the biller today
+    fee = round(min(FEE_CAP_INR, principal * FEE_RATE), 2)
+    repay = round(principal + fee, 2)
+    k = n - 1
+    parts = [round(repay / k, 2)] * k
+    parts[-1] = round(repay - sum(parts[:-1]), 2)
+    dates = debit_dates(today, salary_day, k)
+    flows = [(today, -amount), (today, upfront)] + list(zip(dates, parts))  # bill value received vs everything paid
+    apr = round(xirr(flows) * 100, 2)
+    inst = [{"n": 1, "due": today.isoformat(), "amount": upfront, "note": "Today, from your balance"}] + [
+        {"n": i + 2, "due": d.isoformat(), "amount": a, "note": "Auto-debit the day after salary credit"}
+        for i, (d, a) in enumerate(zip(dates, parts))]
+    cooling = (today + timedelta(days=COOLING_OFF_DAYS)).isoformat()
+    return {
+        "product": f"Pay in {n}",
+        "n_instalments": n,
+        "lender": LENDER,
+        "bill_amount_inr": amount,
+        "upfront_today_inr": upfront,
+        "credit_amount_inr": principal,
+        "processing_fee_inr": fee,
+        "interest_inr": 0.0,
+        "apr_pct": apr,
+        "total_payable_inr": round(upfront + repay, 2),
+        "total_cost_of_credit_inr": fee,
+        "monthly_emi_inr": max(parts),
+        "headline": f"₹{fee:,.2f} fee · all-in APR {apr}%",
+        "installments": inst,
+        "cash_flows": [{"date": d.isoformat(), "amount": round(cf, 2)} for d, cf in flows],
+        "kfs_summary": {
+            "lender": LENDER,
+            "credit_amount_inr": principal,
+            "paid_from_your_balance_today_inr": upfront,
+            "processing_fee_inr": fee,
+            "interest_inr": 0.0,
+            "all_in_apr_pct": apr,
+            "apr_basis": "XIRR of the dated schedule, includes the processing fee (RBI Digital Lending Directions)",
+            "total_cost_of_credit_inr": fee,
+            "repayment_schedule": "; ".join(f"{i['due']}: ₹{i['amount']:,.2f}" for i in inst),
+            "penal_charges": f"₹{PENAL_CHARGE_INR:.0f} flat per overdue instalment (incl. GST), only after 7 days past due; no penal interest",
+            "cooling_off": f"{COOLING_OFF_DAYS} days (until {cooling}): exit by repaying the principal, no fee charged",
+            "disbursal": "Direct to the biller (lender account to biller account); never via a third-party pool",
+            "grievance": GRIEVANCE,
+        },
+    }
+
+
+# ---------------- decision ----------------
+def evaluate_profile(p: dict[str, Any], balance: float, category: str, amount: float,
+                     open_loans: list[dict[str, Any]], today: date, n: int = DEFAULT_SPLIT,
+                     _counter: bool = True) -> dict[str, Any]:
+    """Pure decision for any consumer profile. `balance` is the balance available right now."""
+    rule = CATEGORY_RULES[category]
+    ex = exposure(open_loans)
+    stability = stability_index(p)
     disposable = max(0.0, p["avg_salary"] - p["avg_monthly_spend"])
-    shortfall = max(0.0, checkout_amount - balance)
+    line = credit_line(p)
+    line_available = max(0.0, line - ex["outstanding_principal_inr"])
+    shortfall = round(max(0.0, amount - balance), 2)
+    base = {
+        "merchant_category": category, "category_priority": rule["priority"], "checkout_amount": amount,
+        "available_balance": balance, "shortfall_inr": shortfall,
+        "moment": {"user_segment": "Salaried UPI user", "trigger": "Shortfall detected at checkout",
+                   "shortfall_inr": shortfall, "pre_approved_line_inr": round(line, 2),
+                   "line_available_inr": round(line_available, 2)},
+        "exposure": {**ex, "credit_line_inr": round(line, 2), "line_available_inr": round(line_available, 2)},
+    }
+    if amount <= balance:
+        return {**base, "approved": False, "decision": "NOT_NEEDED", "checks": [], "reasons": [],
+                "signals": {}, "offer": None, "counter_offer": None, "max_eligible_inr": 0.0,
+                "message": "Your balance covers this payment. No credit is offered and no fee is charged."}
 
-    fee = round(min(299.0, checkout_amount * 0.015), 2)  # flat convenience fee, 0% interest
-    total = checkout_amount + fee
-    inst = [round(total / 3, 2)] * 3
-    inst[2] = round(total - inst[0] - inst[1], 2)
-    affordability_ratio = inst[1] / disposable if disposable else 9.9
-    line_limit = min(rule["max_share_of_salary"] * p["avg_salary"], 50000)
-
+    offer = build_offer(amount, balance, n, today, p["salary_day"])
+    principal = offer["credit_amount_inr"]
+    cat_line = rule["max_share_of_salary"] * p["avg_salary"]
+    total_emi = ex["existing_monthly_emi_inr"] + offer["monthly_emi_inr"]
+    foir = total_emi / disposable if disposable else 9.9
     checks = [
-        {"check": "Salary inflow stability (3/3 months, same day)", "pass": stability >= 0.85, "value": round(stability, 3)},
-        {"check": "Affordability: instalment ≤ 40% of monthly disposable income", "pass": affordability_ratio <= 0.40,
-         "value": round(affordability_ratio, 3)},
-        {"check": f"Amount within {merchant_category} line (≤ ₹{line_limit:,.0f})", "pass": checkout_amount <= line_limit,
-         "value": checkout_amount},
-        {"check": "Bill-pay discipline (on-time UPI bill payments)", "pass": p["bill_pay_on_time_ratio"] >= 0.9,
-         "value": p["bill_pay_on_time_ratio"]},
+        {"id": "salary_stability", "check": f"Salary inflow stability ({p['salary_credits']}/{p['expected_salary_credits']} credits, "
+         f"{p['salary_day_consistency']:.0%} on day {p['salary_day']})", "pass": stability >= STABILITY_MIN,
+         "value": round(stability, 3), "threshold": STABILITY_MIN,
+         "reason": "Salary credits are irregular in the last 90 days", "hard": True},
+        {"id": "bill_discipline", "check": f"Bill-pay discipline ({p['bills_on_time']}/{p['bills_total']} bills paid by the due date)",
+         "pass": p["bill_pay_on_time_ratio"] >= ON_TIME_MIN, "value": round(p["bill_pay_on_time_ratio"], 3),
+         "threshold": ON_TIME_MIN, "reason": "Too many recurring bills were paid after their due date", "hard": True},
+        {"id": "category_line", "check": f"Credit within the {category} limit (≤ ₹{cat_line:,.0f})", "pass": principal <= cat_line,
+         "value": principal, "threshold": round(cat_line, 2), "reason": f"₹{principal:,.0f} is above the {category} limit", "hard": False},
+        {"id": "exposure_cap", "check": f"Within the pre-approved line (₹{line_available:,.0f} of ₹{line:,.0f} free)",
+         "pass": principal <= line_available, "value": principal, "threshold": round(line_available, 2),
+         "reason": f"Open checkout loans already use ₹{ex['outstanding_principal_inr']:,.0f} of the ₹{line:,.0f} line", "hard": False},
+        {"id": "foir", "check": f"Affordability: all EMIs ≤ {FOIR_MAX:.0%} of monthly disposable income", "pass": foir <= FOIR_MAX,
+         "value": round(foir, 3), "threshold": FOIR_MAX,
+         "reason": f"EMIs of ₹{total_emi:,.0f}/month would exceed {FOIR_MAX:.0%} of disposable income ₹{disposable:,.0f}", "hard": False},
     ]
     approved = all(c["pass"] for c in checks)
-    today = date.today()
-    apr = round(fee / checkout_amount * 365 / 60 * 100, 2)  # effective annualised cost of the fee over ~60 days
-    result = {
-        "user_id": user_id,
-        "merchant_category": merchant_category,
-        "category_priority": rule["priority"],
-        "checkout_amount": checkout_amount,
-        "available_balance": balance,
-        "shortfall_inr": round(shortfall, 2),
-        "approved": approved,
-        "decision": "APPROVED" if approved else "DECLINED",
-        "checks": checks,
-        "signals": {
-            "avg_monthly_salary": round(p["avg_salary"], 2), "salary_credits_90d": p["salary_credits"],
-            "avg_monthly_spend": round(p["avg_monthly_spend"], 2), "monthly_disposable": round(disposable, 2),
-            "inflow_stability_index": round(stability, 3), "affordability_ratio": round(affordability_ratio, 3),
-        },
-        "offer": {
-            "product": "Pay in 3 Easy Parts",
-            "lender": "Aditya Birla Finance Ltd. (via Paytm LSP)",
-            "interest_rate_pct": 0.0,
-            "convenience_fee_inr": fee,
-            "apr_pct": apr,
-            "total_payable_inr": round(total, 2),
-            "installments": [
-                {"n": 1, "due": today.isoformat(), "amount": inst[0], "note": "Today, at checkout"},
-                {"n": 2, "due": (today + timedelta(days=30)).isoformat(), "amount": inst[1], "note": "Auto-debit after salary credit"},
-                {"n": 3, "due": (today + timedelta(days=60)).isoformat(), "amount": inst[2], "note": "Auto-debit after salary credit"},
-            ],
-            "kfs_summary": {
-                "principal_inr": checkout_amount, "apr_pct": apr, "cooling_off_days": 3,
-                "penal_charges": "None if paid within 7 days of the due date; ₹236 after that (incl. GST)",
-                "disbursal": "Direct to merchant biller (bank-to-bank)", "paperwork": "Zero. Pre-filled KFS, 1-tap accept",
-            },
-        } if approved else None,
+    afford_principal = max(0.0, (FOIR_MAX * disposable - ex["existing_monthly_emi_inr"]) * (MAX_SPLIT - 1) / (1 + FEE_RATE))
+    max_eligible = 0.0 if any(c["hard"] and not c["pass"] for c in checks) else \
+        float(math.floor(max(0.0, min(line_available, cat_line, afford_principal)) / 100) * 100)
+    res = {**base, "approved": approved, "decision": "APPROVED" if approved else "DECLINED", "checks": checks,
+           "reasons": [c["reason"] for c in checks if not c["pass"]],
+           "signals": {"avg_monthly_salary": round(p["avg_salary"], 2), "salary_credits_90d": p["salary_credits"],
+                       "salary_day": p["salary_day"], "avg_monthly_spend": round(p["avg_monthly_spend"], 2),
+                       "monthly_disposable": round(disposable, 2), "existing_monthly_emi": ex["existing_monthly_emi_inr"],
+                       "inflow_stability_index": round(stability, 3), "affordability_ratio": round(foir, 3),
+                       "bill_pay_on_time_ratio": round(p["bill_pay_on_time_ratio"], 3)},
+           "offer": offer if approved else None, "counter_offer": None, "max_eligible_inr": max_eligible,
+           "message": None}
+    if not approved and _counter:
+        res["counter_offer"] = _counter_offer(p, balance, category, amount, open_loans, today, n, checks, max_eligible)
+    return res
+
+
+def _counter_offer(p, balance, category, amount, open_loans, today, n, checks, max_eligible) -> Optional[dict[str, Any]]:
+    failed = {c["id"] for c in checks if not c["pass"]}
+    if failed & {"salary_stability", "bill_discipline"}:
+        return None  # behavioural checks: no product fixes these; the 90-day re-review path applies
+    for m in range(n + 1, MAX_SPLIT + 1):  # longer split, same bill paid in full today
+        alt = evaluate_profile(p, balance, category, amount, open_loans, today, m, _counter=False)
+        if alt["approved"]:
+            return {"type": "LONGER_SPLIT", "n_instalments": m, "offer": alt["offer"],
+                    "message": f"Split into {m} parts instead: ₹{alt['offer']['monthly_emi_inr']:,.0f}/month keeps you within limits"}
+    if max_eligible >= MIN_CREDIT_INR:
+        rest = round(amount - balance - max_eligible, 2)
+        return {"type": "SMALLER_AMOUNT", "n_instalments": MAX_SPLIT, "max_credit_inr": max_eligible, "offer": None,
+                "message": f"We can cover up to ₹{max_eligible:,.0f} now; pay the remaining ₹{max(rest, 0):,.0f} with another method"}
+    return None
+
+
+# ---------------- persona-backed entry points ----------------
+def pre_approved(user_id: str, open_loans: list[dict[str, Any]]) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    p = profile_for(user_id)
+    line = credit_line(p)
+    ex = exposure(open_loans)
+    ok = stability_index(p) >= STABILITY_MIN and p["bill_pay_on_time_ratio"] >= ON_TIME_MIN
+    nxt = debit_dates(date.today(), p["salary_day"], 1)[0] - timedelta(days=1)
+    return {
+        "user_id": user_id, "segment": "Salaried UPI user", "name": PERSONAS[user_id]["name"],
+        "available_balance": available_balance(float(PERSONAS[user_id].get("wallet_balance", 0)), open_loans),
+        "pre_approved": ok, "credit_line_inr": round(line, 2) if ok else 0.0,
+        "line_available_inr": round(max(0.0, line - ex["outstanding_principal_inr"]), 2) if ok else 0.0,
+        "exposure": ex, "next_salary_date": nxt.isoformat(), "avg_monthly_salary": round(p["avg_salary"], 2),
+        "bill_pay_on_time_ratio": round(p["bill_pay_on_time_ratio"], 3),
+        "open_loans": [{k: l[k] for k in ("loan_id", "merchant_category", "principal_inr", "monthly_emi_inr",
+                                          "n_instalments", "cooling_off_ends", "created_at")} for l in open_loans],
+        "latency_ms": round((time.perf_counter() - t0) * 1000, 3),
     }
-    result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-    return result
+
+
+def evaluate(user_id: str, category: str, amount: float, open_loans: list[dict[str, Any]],
+             n: int = DEFAULT_SPLIT, today: Optional[date] = None) -> dict[str, Any]:
+    """Full decision from persona data. latency_ms covers the cold path: the profile is rebuilt on every call
+    (only the seeded 90-day transaction table is cached, as it would be a feature-store read in production)."""
+    t0 = time.perf_counter()
+    p = profile_for(user_id)
+    bal = available_balance(float(PERSONAS[user_id].get("wallet_balance", 0)), open_loans)
+    res = {"user_id": user_id, **evaluate_profile(p, bal, category, amount, open_loans, today or date.today(), n)}
+    res["model_version"] = MODEL_VERSION
+    res["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+    return res
+
+
+def new_loan_record(res: dict[str, Any], offer: dict[str, Any], consent_hash: str, idem: Optional[str]) -> dict[str, Any]:
+    today = date.fromisoformat(offer["installments"][0]["due"])
+    return {
+        "loan_id": f"CHK-{today.strftime('%Y%m%d')}-{uuid.uuid4().hex[:8].upper()}",
+        "merchant_category": res["merchant_category"], "bill_amount_inr": res["checkout_amount"],
+        "upfront_inr": offer["upfront_today_inr"], "principal_inr": offer["credit_amount_inr"],
+        "fee_inr": offer["processing_fee_inr"], "apr_pct": offer["apr_pct"], "monthly_emi_inr": offer["monthly_emi_inr"],
+        "n_instalments": offer["n_instalments"], "schedule": offer["installments"], "idempotency_key": idem,
+        "consent_hash": consent_hash, "cooling_off_ends": (today + timedelta(days=COOLING_OFF_DAYS)).isoformat(),
+    }

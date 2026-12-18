@@ -28,3 +28,12 @@ def consented(client):
     for m in MERCHANTS:
         assert client.post("/api/consent/toggle", json={"subject_id": m, "action": "grant"}).status_code == 200
     return client
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limit_window():
+    """All TestClient calls share one IP; the 100/min limiter is per-IP, so clear its window per test."""
+    from security import RateLimitMiddleware
+    for m in RateLimitMiddleware.instances:
+        m.hits.clear()
+    yield
