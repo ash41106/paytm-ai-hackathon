@@ -13,7 +13,18 @@ from fastapi import Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-TOKEN_SALT = os.environ.get("PULSE_TOKEN_SALT", "pulsecredit-demo-salt").encode()
+def _token_salt() -> bytes:
+    """HMAC salt for pseudonymous ids. Fails closed in production (PULSE_ENV=production): the salt must come from a
+    KMS/secret store via PULSE_TOKEN_SALT. The demo fallback is only allowed outside production."""
+    salt = os.environ.get("PULSE_TOKEN_SALT")
+    if salt:
+        return salt.encode()
+    if os.environ.get("PULSE_ENV", "demo").lower() == "production":
+        raise RuntimeError("PULSE_TOKEN_SALT must be set (from the KMS) when PULSE_ENV=production")
+    return b"pulsecredit-demo-salt"
+
+
+TOKEN_SALT = _token_salt()
 
 ROLES = {"MERCHANT", "RISK_OFFICER"}
 

@@ -108,14 +108,17 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
         </Card>
 
         <Card className="xl:col-span-3" title="Circular-trading fraud graph" icon={<GitFork className="h-4 w-4 text-cyan" />}
-          right={graph && (graph.is_fraud_flagged
-            ? <Badge tone="bad"><ShieldAlert className="h-3.5 w-3.5" /> FLAGGED · {graph.circular_fraud_score}/100</Badge>
-            : <Badge tone="ok"><ShieldCheck className="h-3.5 w-3.5" /> Clean · {graph.circular_fraud_score}/100</Badge>)}>
+          right={graph && (graph.decision === 'BLOCK'
+            ? <Badge tone="bad"><ShieldAlert className="h-3.5 w-3.5" /> BLOCK · {graph.circular_fraud_score}/100</Badge>
+            : graph.decision === 'REFER'
+              ? <Badge tone="warn"><ShieldAlert className="h-3.5 w-3.5" /> REFER to review · {graph.circular_fraud_score}/100</Badge>
+              : <Badge tone="ok"><ShieldCheck className="h-3.5 w-3.5" /> Clear · {graph.circular_fraud_score}/100</Badge>)}>
           {graphErr && <ErrorBox error={`RBAC enforced by the API: ${graphErr}`} action={switchBtn} />}
           {!isRisk && !graphErr && locked(loadGraph, 'The fraud graph')}
           {isRisk && !graph && !graphErr && <Spinner label="Building NetworkX money-flow graph…" />}
           {graph && (
             <>
+              <div data-testid="fraud-scope" className="mb-2 rounded-lg bg-canvas px-2 py-1 text-[11px] text-slate-600">{graph.data_scope}</div>
               <FraudGraphCanvas nodes={graph.graph.nodes} edges={graph.graph.edges} />
               <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4">
                 <Metric k="Reciprocity" v={pct(graph.reciprocity_ratio)} bad={graph.reciprocity_ratio > 0.1} />
@@ -123,9 +126,17 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
                 <Metric k="Top-5 payer share" v={pct(graph.payer_concentration_index)} bad={graph.payer_concentration_index > 0.35} />
                 <Metric k="Loop volume" v={inrShort(graph.loop_volume_inr)} bad={graph.loop_volume_inr > 0} />
               </div>
+              {graph.reason_codes.length > 0 && (
+                <ul data-testid="fraud-reasons" className="mt-3 space-y-0.5 text-xs text-slate-700">
+                  {graph.reason_codes.map((r) => <li key={r.code}><span className="font-mono text-slate-400">{r.code}</span> {r.text}</li>)}
+                </ul>
+              )}
+              <div className="mt-2 text-[11px] text-slate-400">
+                {graph.model_version} · CLEAR &lt; {graph.governance.refer_at} ≤ REFER (manual review) · BLOCK ≥ {graph.governance.block_at} with ≥ {graph.governance.block_min_signals} independent signals · {graph.governance.note} · ego-net {graph.compute.ego_nodes} nodes, {graph.compute.ms} ms
+              </div>
               {graph.loop_proof.length > 0 && (
                 <div className="mt-3 rounded-xl bg-red-50 p-3 text-xs text-red-800">
-                  <div className="mb-1 flex items-center gap-1 font-semibold"><AlertOctagon className="h-4 w-4" /> Loop proof (masked handles)</div>
+                  <div className="mb-1 flex items-center gap-1 font-semibold"><AlertOctagon className="h-4 w-4" /> Distinct time-ordered loops through the merchant (masked handles; counterparties unverified)</div>
                   {graph.loop_proof.map((p) => <div key={p} className="font-mono">{p}</div>)}
                 </div>
               )}

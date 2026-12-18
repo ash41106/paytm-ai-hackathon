@@ -194,7 +194,7 @@ def analyze(merchant_id: MerchantId, role: str = Depends(get_role)):
                               consent_hash=consent["consent_hash"],
                               details={"limit_inr": uw["limit"], "apr_pct": uw["apr"], "pd": sr["probability_of_default"]})
         if fraud["is_fraud_flagged"]:
-            db.append_audit("FRAUD_FLAG", subject, model_version="fraud-graph-scc-v1.1",
+            db.append_audit("FRAUD_FLAG", subject, model_version=fraud["model_version"],
                             score=int(fraud["circular_fraud_score"]), decision="BLOCK", reason_codes=fraud["evidence"],
                             consent_hash=consent["consent_hash"], details={"loops": fraud["cycle_count"]})
     fraud_public = {k: v for k, v in fraud.items() if k != "graph"}

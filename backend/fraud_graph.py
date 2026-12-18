@@ -1,96 +1,268 @@
-"""Circular-trading and mule-loop detector on a directed, weighted UPI money-flow graph."""
+"""Circular-trading / round-tripping detector on the merchant's UPI money-flow ego-network.
+
+Production assumptions (stated, not hidden):
+* Visibility: a PSP sees only legs that touch its own handles (on-us) plus the merchant's own legs. With
+  `on_us_only=True` (default) third-party legs are kept only when BOTH handles are on-us (@paytm), so the detector never
+  relies on PSP-to-PSP legs Paytm would not have. Off-us loops are a roadmap item (NPCI / bureau signals).
+* Refunds, chargebacks and reversals are not trade: they are excluded and netted against the payer's inflow.
+* A loop is money that comes BACK: legs must be time-ordered, each within WINDOW_DAYS of the previous one.
+* Only loops through the merchant count (ego-net); third parties only on other people's loops are never labelled.
+* Work is bounded: the ego-net is capped (MAX_EGO_NODES by volume), cycle enumeration has a count and time budget.
+* Decision: CLEAR / REFER (manual review queue, with reason codes) / BLOCK (high score AND >= 2 independent signals).
+"""
 from __future__ import annotations
 
+import time
+from bisect import bisect_left
+from collections import defaultdict, deque
 from functools import lru_cache
 from typing import Any
 
 import networkx as nx
+import pandas as pd
 
 from data_generator import PERSONAS, get_transactions
 from security import mask_upi, tokenize
 
+CONFIG: dict[str, Any] = {
+    "version": "fraud-graph-egonet-v2.0",
+    "weights": {"reciprocity": 0.40, "round_amount": 0.25, "concentration": 0.20, "loops": 0.15},
+    "norms": {"reciprocity": 0.30, "round_amount": 0.40, "concentration_floor": 0.15, "concentration_span": 0.35,
+              "loops": 5},
+    "refer_at": 40.0,
+    "block_at": 75.0,
+    "block_min_signals": 2,
+    "block_on_signals": 3,        # three independent signals block regardless of the weighted score (evasion-robust)
+    "signal_thresholds": {"reciprocity": 0.25, "round_amount": 0.30, "concentration": 0.50, "loops": 3},
+    "window_days": 3,
+    "max_cycle_len": 4,
+    "max_ego_nodes": 300,
+    "cycle_budget": 2000,
+    "time_budget_s": 0.5,
+    "on_us_suffixes": ("@paytm",),
+    "calibration_note": "Weights and cut-offs are expert-set (not fitted on labelled fraud outcomes); "
+                        "they are versioned here and must be validated on labelled cases before production.",
+}
+REVERSAL_KINDS = ("refund", "chargeback", "reversal")
 
-@lru_cache(maxsize=8)
-def analyze_fraud(persona_id: str) -> dict[str, Any]:
-    df = get_transactions(persona_id)
-    me = PERSONAS[persona_id]["upi"]
 
-    G = nx.DiGraph()
-    for (u, v), g in df.groupby(["payer", "payee"]):
-        G.add_edge(u, v, weight=float(g["amount"].sum()), count=int(len(g)),
-                   round_count=int((g["amount"] % 1000 == 0).sum()))
+def _on_us(h: str) -> bool:
+    return h.endswith(CONFIG["on_us_suffixes"])
 
-    inflow = df[df["payee"] == me]
-    outflow = df[df["payer"] == me]
-    gmv = float(inflow["amount"].sum()) or 1.0
 
-    # reciprocity: share of GMV from counterparties that the merchant also pays back
-    out_cps = set(outflow["payee"])
-    recip_in = float(inflow[inflow["payer"].isin(out_cps)]["amount"].sum())
-    reciprocity_ratio = recip_in / gmv
+def _is_round(amount: float) -> bool:
+    paise = int(round(amount * 100))
+    return paise >= 100_000 and paise % 100_000 == 0  # integer test: multiples of ₹1,000
+
+
+def _matched_round_trip(ins: list[tuple[pd.Timestamp, float]], outs: list[tuple[pd.Timestamp, float]],
+                        window: pd.Timedelta) -> float:
+    """Value that went one way and came back the other way within `window` (FIFO, both directions)."""
+    ev = sorted([(t, a, "in") for t, a in ins] + [(t, a, "out") for t, a in outs])
+    open_: dict[str, deque] = {"in": deque(), "out": deque()}
+    matched = 0.0
+    for t, a, side in ev:
+        other = open_["out" if side == "in" else "in"]
+        while other and t - other[0][0] > window:
+            other.popleft()
+        rem = a
+        while rem > 0 and other:
+            ot, oa = other[0]
+            m = min(rem, oa)
+            matched += m
+            rem -= m
+            if m >= oa:
+                other.popleft()
+            else:
+                other[0] = (ot, oa - m)
+        if rem > 0:
+            open_[side].append((t, rem))
+    return matched
+
+
+def _time_ordered(cycle: list[str], times: dict[tuple[str, str], list], window: pd.Timedelta) -> bool:
+    """Is there a sequence of txns along the cycle, each leg after the previous and within `window`?"""
+    legs = [(cycle[k], cycle[(k + 1) % len(cycle)]) for k in range(len(cycle))]
+    for t0 in times[legs[0]]:
+        t, ok = t0, True
+        for leg in legs[1:]:
+            ts = times[leg]
+            i = bisect_left(ts, t)
+            if i == len(ts) or ts[i] - t > window:
+                ok = False
+                break
+            t = ts[i]
+        if ok:
+            return True
+    return False
+
+
+def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True) -> dict[str, Any]:
+    cfg, t_start = CONFIG, time.perf_counter()
+    window = pd.Timedelta(days=cfg["window_days"])
+    kind = df["kind"] if "kind" in df.columns else pd.Series("inflow", index=df.index)
+    rev = df[kind.isin(REVERSAL_KINDS)]
+    trade = df[~kind.isin(REVERSAL_KINDS)]
+    if on_us_only:
+        touch = (trade["payer"] == me) | (trade["payee"] == me)
+        both_on_us = trade["payer"].str.endswith(cfg["on_us_suffixes"]) & trade["payee"].str.endswith(cfg["on_us_suffixes"])
+        trade = trade[touch | both_on_us]
+
+    inflow = trade[trade["payee"] == me]
+    outflow = trade[trade["payer"] == me]
+    refunds_by_cp = rev[rev["payer"] == me].groupby("payee")["amount"].sum()
+    in_by_cp = inflow.groupby("payer")["amount"].sum()
+    net_in_by_cp = (in_by_cp - refunds_by_cp.reindex(in_by_cp.index, fill_value=0.0)).clip(lower=0.0)
+    gmv = float(net_in_by_cp.sum()) or 1.0
+
+    # reciprocity: value that round-trips with the same counterparty inside the time window
+    cps = set(inflow["payer"]) & set(outflow["payee"])
+    round_trip = 0.0
+    if cps:
+        ig = {k: g for k, g in inflow[inflow["payer"].isin(cps)].groupby("payer")}
+        og = {k: g for k, g in outflow[outflow["payee"].isin(cps)].groupby("payee")}
+        for cp in cps:
+            i, o = ig[cp], og[cp]
+            round_trip += _matched_round_trip(list(zip(i["ts"], i["amount"])), list(zip(o["ts"], o["amount"])), window)
+    reciprocity_ratio = min(1.0, round_trip / gmv)
     returned = float(outflow[outflow["payee"].isin(set(inflow["payer"]))]["amount"].sum())
-    return_flow_ratio = returned / gmv
+    return_flow_ratio = min(1.0, returned / gmv)
 
-    round_amount_ratio = float(((inflow["amount"] % 1000 == 0) & (inflow["amount"] >= 1000)).mean())
-    by_payer = inflow.groupby("payer")["amount"].sum().sort_values(ascending=False)
+    paise = (trade["amount"] * 100).round().astype("int64")
+    trade = trade.assign(_round=(paise >= 100_000) & (paise % 100_000 == 0))
+    inflow = trade[trade["payee"] == me]
+    round_amount_ratio = float(inflow["_round"].mean()) if len(inflow) else 0.0
+    by_payer = net_in_by_cp.sort_values(ascending=False)
     payer_concentration_index = float(by_payer.head(5).sum() / gmv)
 
-    sccs = [sorted(c) for c in nx.strongly_connected_components(G) if len(c) > 1]
-    cycles = []
-    for c in nx.simple_cycles(G, length_bound=4):
-        if len(c) >= 2:
-            cycles.append(c)
-        if len(cycles) >= 60:
+    # ---- bounded ego-net: the merchant plus the highest-volume counterparties (and their on-us neighbours) ----
+    agg = trade.groupby(["payer", "payee"]).agg(weight=("amount", "sum"), count=("amount", "size"),
+                                                round_count=("_round", "sum")).reset_index()
+    G = nx.DiGraph()
+    G.add_edges_from((u, v, {"weight": float(w), "count": int(c), "round_count": int(rc)})
+                     for u, v, w, c, rc in zip(agg["payer"], agg["payee"], agg["weight"], agg["count"], agg["round_count"]))
+    if me not in G:
+        G.add_node(me)
+    vol = defaultdict(float)
+    for u, v, d in G.edges(data=True):
+        vol[u] += d["weight"]
+        vol[v] += d["weight"]
+    hop1 = set(G.successors(me)) | set(G.predecessors(me))
+    hop2 = {n for h in hop1 for n in (set(G.successors(h)) | set(G.predecessors(h)))}
+    ego = sorted(({me} | hop1 | hop2) - {me}, key=lambda n: -vol[n])[: cfg["max_ego_nodes"]]
+    E = G.subgraph([me] + ego).copy()
+
+    times: dict[tuple[str, str], list] = defaultdict(list)
+    ego_set = set(E.nodes)
+    sub_tx = trade[trade["payer"].isin(ego_set) & trade["payee"].isin(ego_set)]
+    for u, v, t in zip(sub_tx["payer"], sub_tx["payee"], sub_tx["ts"]):
+        times[(u, v)].append(t)
+    for k in times:
+        times[k].sort()
+
+    seen: set[frozenset] = set()
+    cycles: list[list[str]] = []
+    enumerated, truncated = 0, False
+    for c in nx.simple_cycles(E, length_bound=cfg["max_cycle_len"]):
+        enumerated += 1
+        if enumerated > cfg["cycle_budget"] or time.perf_counter() - t_start > cfg["time_budget_s"]:
+            truncated = True
             break
+        if me not in c or len(c) < 2:
+            continue
+        k = c.index(me)
+        c = c[k:] + c[:k]          # rotate to start at the merchant
+        key = frozenset(c)
+        if key in seen or not _time_ordered(c, times, window):
+            continue
+        seen.add(key)
+        cycles.append(c)
     loop_nodes = {n for c in cycles for n in c}
     loop_edges = {(c[k], c[(k + 1) % len(c)]) for c in cycles for k in range(len(c))}
-    loop_volume = sum(G[u][v]["weight"] for u, v in loop_edges if u == me or v == me) / 2
+    # money that actually circulates on a loop is bounded by its thinnest leg
+    loop_volume = min(gmv, sum(min(E[c[k]][c[(k + 1) % len(c)]]["weight"] for k in range(len(c))) for c in cycles))
 
-    s = (0.40 * min(1.0, reciprocity_ratio / 0.30)
-         + 0.25 * min(1.0, round_amount_ratio / 0.40)
-         + 0.20 * min(1.0, max(0.0, payer_concentration_index - 0.15) / 0.35)
-         + 0.15 * (1.0 if cycles else 0.0))
-    circular_fraud_score = round(100 * s, 1)
-    is_fraud_flagged = circular_fraud_score >= 60
+    n = cfg["norms"]
+    w = cfg["weights"]
+    s = (w["reciprocity"] * min(1.0, reciprocity_ratio / n["reciprocity"])
+         + w["round_amount"] * min(1.0, round_amount_ratio / n["round_amount"])
+         + w["concentration"] * min(1.0, max(0.0, payer_concentration_index - n["concentration_floor"]) / n["concentration_span"])
+         + w["loops"] * min(1.0, len(cycles) / n["loops"]))
+    score = round(100 * s, 1)
+    th = cfg["signal_thresholds"]
+    signals = {"reciprocity": reciprocity_ratio >= th["reciprocity"], "round_amount": round_amount_ratio >= th["round_amount"],
+               "concentration": payer_concentration_index >= th["concentration"], "loops": len(cycles) >= th["loops"]}
+    n_sig = sum(signals.values())
+    if (score >= cfg["block_at"] and n_sig >= cfg["block_min_signals"]) or n_sig >= cfg["block_on_signals"]:
+        decision = "BLOCK"
+    elif score >= cfg["refer_at"] or n_sig >= 1:
+        decision = "REFER"
+    else:
+        decision = "CLEAR"
 
-    # graph payload: the merchant, every loop node, the top legit payers and the suppliers
-    keep = {me} | loop_nodes | set(by_payer.head(14).index) | set(outflow["payee"].unique()[:6])
-    sub = G.subgraph(keep)
+    reason_codes = []
+    if signals["reciprocity"] or reciprocity_ratio > 0.10:
+        reason_codes.append({"code": "FG01_ROUND_TRIP", "text": f"{reciprocity_ratio * 100:.0f}% of net collections were paid back "
+                             f"to the same handle within {cfg['window_days']} days (₹{round_trip:,.0f})"})
+    if cycles:
+        reason_codes.append({"code": "FG02_LOOPS", "text": f"{len(cycles)} distinct time-ordered money loop(s) through the merchant "
+                             f"involving {len(loop_nodes) - 1} counterparty handle(s)"})
+    if round_amount_ratio > 0.15:
+        reason_codes.append({"code": "FG03_ROUND_AMOUNTS", "text": f"{round_amount_ratio * 100:.0f}% of collections are exact ₹1,000 multiples"})
+    if payer_concentration_index > 0.35:
+        reason_codes.append({"code": "FG04_CONCENTRATION", "text": f"Top-5 payers account for {payer_concentration_index * 100:.0f}% of net collections"})
+
+    # ---- graph payload: the merchant, loop counterparties, top payers, suppliers ----
+    out_payees = set(outflow["payee"])
+    keep = {me} | loop_nodes | set(by_payer.head(14).index) | set(list(outflow["payee"].unique())[:6])
+    sub = E.subgraph([k for k in keep if k in E])
     nodes = []
-    for n in sub.nodes:
-        vol = sum(d["weight"] for _, _, d in sub.in_edges(n, data=True)) + sum(d["weight"] for _, _, d in sub.out_edges(n, data=True))
-        role = "merchant" if n == me else ("colluder" if n in loop_nodes else
-               ("supplier" if n in set(outflow["payee"]) else "customer"))
-        nodes.append({"id": tokenize(n), "label": mask_upi(n), "role": role,
-                      "volume": round(vol, 2), "is_suspicious": n in loop_nodes and n != me or (n == me and bool(cycles))})
-    edges = []
-    for u, v, d in sub.edges(data=True):
-        edges.append({"source": tokenize(u), "target": tokenize(v), "amount": round(d["weight"], 2),
-                      "count": d["count"], "round_ratio": round(d["round_count"] / d["count"], 2),
-                      "is_suspicious": (u, v) in loop_edges})
+    for nd in sub.nodes:
+        v = sum(d["weight"] for _, _, d in sub.in_edges(nd, data=True)) + sum(d["weight"] for _, _, d in sub.out_edges(nd, data=True))
+        role = "merchant" if nd == me else ("loop_counterparty" if nd in loop_nodes else
+               ("supplier" if nd in out_payees else "customer"))
+        nodes.append({"id": tokenize(nd), "label": mask_upi(nd), "role": role, "volume": round(v, 2),
+                      "is_suspicious": (nd in loop_nodes and nd != me) or (nd == me and bool(cycles))})
+    edges = [{"source": tokenize(u), "target": tokenize(v), "amount": round(d["weight"], 2), "count": d["count"],
+              "round_ratio": round(d["round_count"] / d["count"], 2), "is_suspicious": (u, v) in loop_edges}
+             for u, v, d in sub.edges(data=True)]
 
     proof = [" → ".join(mask_upi(x) for x in c + [c[0]]) for c in sorted(cycles, key=len)[:5]]
-    evidence = []
-    if cycles:
-        evidence.append(f"{len(cycles)} closed money loops (length 2–4) found across {len(loop_nodes) - 1} counter-party handles")
-    if reciprocity_ratio > 0.1:
-        evidence.append(f"{reciprocity_ratio * 100:.0f}% of GMV comes from handles the merchant pays back (₹{returned:,.0f} returned)")
-    if round_amount_ratio > 0.15:
-        evidence.append(f"{round_amount_ratio * 100:.0f}% of collections are round ₹1,000 / ₹5,000 multiples")
-    if payer_concentration_index > 0.35:
-        evidence.append(f"Top-5 payers account for {payer_concentration_index * 100:.0f}% of GMV")
-
     return {
+        "model_version": cfg["version"],
         "reciprocity_ratio": round(reciprocity_ratio, 4),
         "return_flow_ratio": round(return_flow_ratio, 4),
         "round_amount_ratio": round(round_amount_ratio, 4),
         "payer_concentration_index": round(payer_concentration_index, 4),
-        "scc_count": len(sccs),
+        "scc_count": sum(1 for c in nx.strongly_connected_components(E) if len(c) > 1 and me in c),
         "cycle_count": len(cycles),
         "loop_volume_inr": round(loop_volume, 2),
-        "circular_fraud_score": circular_fraud_score,
-        "is_fraud_flagged": bool(is_fraud_flagged),
+        "refunds_excluded_inr": round(float(rev["amount"].sum()) if len(rev) else 0.0, 2),
+        "circular_fraud_score": score,
+        "decision": decision,
+        "is_fraud_flagged": decision == "BLOCK",
+        "refer_for_review": decision == "REFER",
+        "signals": signals,
+        "reason_codes": reason_codes,
         "loop_proof": proof,
-        "evidence": evidence,
+        "evidence": [r["text"] for r in reason_codes],
+        "data_scope": ("Built from on-us Paytm legs and the merchant's own legs only; PSP-to-PSP legs are not visible to "
+                       "Paytm and are excluded." if on_us_only else "All legs in the feed (synthetic: includes third-party legs)."),
+        "governance": {"config_version": cfg["version"], "refer_at": cfg["refer_at"], "block_at": cfg["block_at"],
+                       "block_min_signals": cfg["block_min_signals"], "note": cfg["calibration_note"]},
+        "compute": {"ego_nodes": E.number_of_nodes(), "cycles_enumerated": enumerated, "truncated": truncated,
+                    "ms": round((time.perf_counter() - t_start) * 1000, 1)},
         "graph": {"nodes": nodes, "edges": edges},
     }
+
+
+@lru_cache(maxsize=64)
+def _cached(persona_id: str, n_txns: int, last_ts: str) -> dict[str, Any]:
+    return analyze_transactions(get_transactions(persona_id), PERSONAS[persona_id]["upi"])
+
+
+def analyze_fraud(persona_id: str) -> dict[str, Any]:
+    """Cached per merchant AND data version (txn count + last timestamp): new transactions invalidate the entry.
+    In production this is a precomputed feature in a feature store, refreshed by a streaming job."""
+    df = get_transactions(persona_id)
+    return _cached(persona_id, len(df), str(df["ts"].max()) if len(df) else "")

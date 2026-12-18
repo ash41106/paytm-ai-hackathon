@@ -17,8 +17,8 @@ export default function FraudGraphCanvas({ nodes, edges }: { nodes: GraphNode[];
   const placed = useMemo(() => {
     const maxVol = Math.max(1, ...nodes.map((n) => n.volume))
     const radius = (n: GraphNode) => (n.role === 'merchant' ? 26 : 7 + 14 * Math.sqrt(n.volume / maxVol))
-    const inner = nodes.filter((n) => n.role === 'colluder')
-    const outer = nodes.filter((n) => n.role !== 'colluder' && n.role !== 'merchant')
+    const inner = nodes.filter((n) => n.role === 'loop_counterparty')
+    const outer = nodes.filter((n) => n.role !== 'loop_counterparty' && n.role !== 'merchant')
       .sort((a, b) => (a.role === b.role ? b.volume - a.volume : a.role === 'supplier' ? -1 : 1))
     const map = new Map<string, Placed>()
     nodes.filter((n) => n.role === 'merchant').forEach((n) => map.set(n.id, { ...n, x: CX, y: CY, r: radius(n) }))
@@ -126,7 +126,7 @@ export default function FraudGraphCanvas({ nodes, edges }: { nodes: GraphNode[];
         <Legend c="#002970" t="Merchant (Soundbox)" />
         <Legend c="#00BAF2" t="Customer payer" />
         <Legend c="#F59E0B" t="Supplier (outflow)" />
-        <Legend c="#EF4444" t="Loop / colluder handle" />
+        <Legend c="#EF4444" t="Loop counterparty (unverified)" />
         <span>Edge width = ₹ volume · hover for details</span>
       </div>
     </div>

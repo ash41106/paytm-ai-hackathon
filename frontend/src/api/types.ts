@@ -58,11 +58,20 @@ export interface FraudSummary {
   loop_volume_inr: number
   circular_fraud_score: number
   is_fraud_flagged: boolean
+  model_version: string
+  refunds_excluded_inr: number
+  decision: 'CLEAR' | 'REFER' | 'BLOCK'
+  refer_for_review: boolean
+  signals: Record<string, boolean>
+  reason_codes: { code: string; text: string }[]
+  data_scope: string
+  governance: { config_version: string; refer_at: number; block_at: number; block_min_signals: number; note: string }
+  compute: { ego_nodes: number; cycles_enumerated: number; truncated: boolean; ms: number }
   loop_proof: string[]
   evidence: string[]
 }
 
-export interface GraphNode { id: string; label: string; role: 'merchant' | 'colluder' | 'supplier' | 'customer'; volume: number; is_suspicious: boolean }
+export interface GraphNode { id: string; label: string; role: 'merchant' | 'loop_counterparty' | 'supplier' | 'customer'; volume: number; is_suspicious: boolean }
 export interface GraphEdge { source: string; target: string; amount: number; count: number; round_ratio: number; is_suspicious: boolean }
 export interface FraudGraph extends FraudSummary { graph: { nodes: GraphNode[]; edges: GraphEdge[] } }
 
