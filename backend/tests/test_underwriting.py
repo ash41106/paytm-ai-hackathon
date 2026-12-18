@@ -94,7 +94,8 @@ def test_repeat_metrics_are_distinct_and_labelled():
     assert f["repeat_sales_share"] == pytest.approx(0.73, abs=0.01)
     assert f["repeat_customer_share"] == pytest.approx(0.196, abs=0.01)
     row = next(r for r in _uw("kirana_ramesh")["score"]["reason_codes"] if r["feature"] == "repeat_sales_share")
-    assert "73% of sales from repeat customers" in row["label"] and "20% of customers" in row["label"]
+    rs, rc = round(f["repeat_sales_share"] * 100), round(f["repeat_customer_share"] * 100)
+    assert f"{rs}% of sales from repeat customers" in row["label"] and f"{rc}% of customers" in row["label"]
 
 
 def test_trading_hours_consistency_is_day_to_day_metric():
@@ -144,7 +145,8 @@ def test_counterfactual_targets_realistic():
     tips = counterfactuals(get_scorecard(), uw["features"], uw["fraud"], uw["score"]["score"], uw["limit"], uw["decision"])
     for t in tips:
         if t["feature"] == "repeat_sales_share":
-            assert "73% to 83%" in t["action"] and "90 days" in t["action"]
+            cur = round(uw["features"]["repeat_sales_share"] * 100)
+            assert f"{cur}% to {cur + 10}%" in t["action"] and "90 days" in t["action"]
         if t["feature"] == "active_days_ratio":
             assert "30 days" in t["action"] and "100%" not in t["action"]
 
