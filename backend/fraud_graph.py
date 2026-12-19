@@ -274,7 +274,7 @@ def analyze_transactions(df: pd.DataFrame, me: str, on_us_only: bool = True,
     }
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=512)
 def _cached(persona_id: str, n_txns: int, last_ts: str) -> dict[str, Any]:
     p = PERSONAS[persona_id]
     return analyze_transactions(get_transactions(persona_id), p["upi"], my_handles=tuple(p.get("handles", ())))

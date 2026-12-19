@@ -87,7 +87,7 @@ def features_from_inflow(inflow: pd.DataFrame, daily: pd.Series, days: int = DAY
     }
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=512)
 def compute_features(persona_id: str, outage_dates: tuple = ()) -> dict[str, float]:
     """Same data hygiene as the Flex replay (collections_engine.clean_daily): refunds/chargebacks/reversals netted,
     outage days dropped (missing, not zero)."""
@@ -104,7 +104,7 @@ def compute_features(persona_id: str, outage_dates: tuple = ()) -> dict[str, flo
     return features_from_inflow(inflow, daily, refunds_inr=refunds)
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=512)
 def forecast_14d(persona_id: str) -> dict[str, Any]:
     """Exponential smoothing on the de-seasonalised level x day-of-week seasonality.
 

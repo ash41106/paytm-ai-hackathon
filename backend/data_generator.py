@@ -230,13 +230,77 @@ _GENERATORS = {
 }
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=512)
 def get_transactions(persona_id: str) -> pd.DataFrame:
     if persona_id not in _GENERATORS:
         raise KeyError(persona_id)
     df = _GENERATORS[persona_id]()
     df["ts"] = pd.to_datetime(df["ts"])
     return df.sort_values("ts").reset_index(drop=True)
+
+
+# ---------- self-serve merchants (signed up in the app) ----------
+# In production the 90-day history comes from the Paytm Soundbox settlement ledger (on-us data, after consent).
+# This sandbox feed stands in for that ledger: a deterministic history shaped by the merchant's category and the
+# sales band they declared, so every engine runs end to end for a real sign-up. It is labelled as a sandbox feed.
+CATEGORY_SHAPES: dict[str, dict[str, Any]] = {
+    "kirana":      {"label": "Kirana / Grocery", "ticket": (60, 160, 450), "dow": [1.0, .95, .95, 1.0, 1.05, 1.18, 1.12], "repeat": .74, "noise": .08},
+    "food":        {"label": "Food / Restaurant / Tea stall", "ticket": (30, 90, 400), "dow": [.9, .9, .95, 1.0, 1.1, 1.3, 1.25], "repeat": .6, "noise": .12},
+    "pharmacy":    {"label": "Medical / Pharmacy", "ticket": (80, 250, 1200), "dow": [1.05, 1.0, 1.0, 1.0, 1.0, 1.0, .9], "repeat": .7, "noise": .07},
+    "clothing":    {"label": "Clothing / Footwear", "ticket": (300, 800, 3000), "dow": [.8, .8, .85, .9, 1.05, 1.4, 1.5], "repeat": .4, "noise": .2},
+    "electronics": {"label": "Mobile / Electronics", "ticket": (200, 900, 9000), "dow": [.85, .85, .9, .95, 1.05, 1.3, 1.3], "repeat": .35, "noise": .25},
+    "services":    {"label": "Services / Salon / Repair", "ticket": (100, 300, 1500), "dow": [.9, .95, .95, 1.0, 1.05, 1.25, 1.2], "repeat": .55, "noise": .15},
+    "other":       {"label": "Other shop", "ticket": (80, 250, 1500), "dow": [1, 1, 1, 1, 1.05, 1.15, 1.1], "repeat": .55, "noise": .12},
+}
+
+
+def _seed(merchant_id: str) -> int:
+    import hashlib
+    return int(hashlib.sha256(merchant_id.encode()).hexdigest()[:8], 16)
+
+
+def _gen_selfserve(merchant_id: str) -> pd.DataFrame:
+    p = PERSONAS[merchant_id]
+    shape = CATEGORY_SHAPES.get(p.get("category_key", "other"), CATEGORY_SHAPES["other"])
+    rng = np.random.default_rng(_seed(merchant_id))
+    me = p["upi"]
+    daily = float(p["monthly_sales"]) / 30.0
+    lo, mode, hi = shape["ticket"]
+    regulars = [f"cust{i:03d}.{merchant_id[-4:]}@{rng.choice(PSPS)}" for i in range(120)]
+    w = 1 / np.arange(1, 121) ** 0.35
+    w /= w.sum()
+    closed = set(int(x) for x in rng.choice(DAYS, size=int(rng.integers(1, 5)), replace=False))
+    rows: list[tuple] = []
+    walk = 0
+    for d in range(DAYS):
+        if d in closed:
+            continue
+        wd = (START_DATE + timedelta(days=d)).weekday()
+        target = daily * shape["dow"][wd] * max(0.2, rng.normal(1, shape["noise"]))
+        total = 0.0
+        while total < target:
+            amt = int(rng.triangular(lo, mode, hi))
+            if rng.random() < shape["repeat"]:
+                payer = regulars[rng.choice(120, p=w)]
+            else:
+                walk += 1
+                payer = f"walkin{walk:05d}@{rng.choice(PSPS)}"
+            rows.append((_ts(d, _peak_hour(rng), int(rng.integers(0, 60))), payer, me, float(amt), "inflow"))
+            total += amt
+        if wd == 0:  # weekly restock from a supplier
+            rows.append((_ts(d, 14, 5), me, "wholesale.supplier@hdfcbank", float(round(daily * 7 * rng.uniform(0.45, 0.6), -2)), "outflow"))
+    return pd.DataFrame(rows, columns=["ts", "payer", "payee", "amount", "kind"])
+
+
+def register_merchant(merchant_id: str, profile: dict[str, Any]) -> None:
+    """Make a signed-up merchant visible to every engine (called at onboarding and again at startup)."""
+    shape = CATEGORY_SHAPES.get(profile.get("category_key", "other"), CATEGORY_SHAPES["other"])
+    PERSONAS[merchant_id] = {
+        "id": merchant_id, "type": "merchant", "tagline": "Paytm merchant", "pan": None,
+        "category": shape["label"], **profile,
+    }
+    _GENERATORS[merchant_id] = lambda mid=merchant_id: _gen_selfserve(mid)
+    get_transactions.cache_clear()
 
 
 def bill_ledger(persona_id: str) -> pd.DataFrame:

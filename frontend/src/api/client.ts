@@ -1,4 +1,5 @@
 import type {
+  Account, Session,
   Analysis, AuditResponse, CheckoutAcceptResult, CheckoutCategory, CheckoutPreapproved, CheckoutResult, ConsentStatus, Economics, EconomicsInput,
   CollectionsRun, FlexSim, Forecast, Ladder, LadderPolicy, NudgeReport, ProactiveOffer, ReviewQueue, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
 } from './types'
@@ -24,7 +25,7 @@ export const setPrincipal = (id: SubjectId) => { currentMerchant = id }
  * The demo persona picker logs in with the demo PIN behind the scenes so the demo stays one click.
  * In production the Paytm app session / OIDC issues the token and the demo login endpoint is disabled. */
 const DEMO_PIN = '1234'
-const SUBJECTS = ['kirana_ramesh', 'electronics_priya', 'fraud_vikram', 'consumer_arjun'] as const
+const SUBJECTS: readonly string[] = ['kirana_ramesh', 'electronics_priya', 'fraud_vikram', 'consumer_arjun']
 const tokens = new Map<string, { token: string; exp: number }>()
 export const STAFF = 'risk.officer.1'
 export const STAFF_2 = 'risk.officer.2'
@@ -41,29 +42,33 @@ async function tokenFor(user: string): Promise<string> {
   return j.access_token
 }
 
-/** Who acts: staff when the Risk Officer view is on; otherwise the data principal named in the call (own data). */
-function actor(path: string, body: unknown, as?: string): string {
-  if (as) return as
-  if (path.startsWith('/api/checkout/')) return 'consumer_arjun'  // the Checkout tab always acts as the consumer
-  if (currentRole === 'RISK_OFFICER') return STAFF
-  const b = (body ?? {}) as Record<string, unknown>
-  const inBody = ['merchant_id', 'user_id', 'subject_id'].map((k) => b[k]).find((v) => SUBJECTS.includes(v as never))
-  const inPath = SUBJECTS.find((s) => path.includes(`/${s}`) || path.includes(`=${s}`))
-  return (inBody as string | undefined) ?? inPath ?? currentMerchant
+/* ---------- real user session (mobile + MPIN) ----------
+ * When a signed-up merchant is logged in, every call carries THEIR token and nothing else; the demo persona
+ * logins above are used only inside the Demo area. The token lives in sessionStorage (closes with the tab). */
+const SESSION_KEY = 'pulse.session'
+let session: { token: string; exp: number; merchantId: string } | null = (() => {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null')
+    return s && s.exp > Date.now() ? s : null
+  } catch { return null }
+})()
+let onExpired: (() => void) | null = null
+export const onSessionExpired = (fn: () => void) => { onExpired = fn }
+export const currentSession = () => session
+export function startSession(s: Session) {
+  session = { token: s.access_token, exp: Date.now() + s.expires_in * 1000, merchantId: s.merchant_id }
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify(session))
+}
+export function endSession() { session = null; sessionStorage.removeItem(SESSION_KEY) }
+let demoMode = false
+export const setDemoMode = (on: boolean) => { demoMode = on }
+
+async function publicPost<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  return parse<T>(res)
 }
 
-async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, as?: string): Promise<T> {
-  const who = actor(path, body, as)
-  const send = async () => fetch(path, {
-    method,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await tokenFor(who)}` },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
-  let res = await send()
-  if (res.status === 401 && tokens.has(who)) {  // the server restarted with a new per-process key: log in again once
-    tokens.delete(who)
-    res = await send()
-  }
+async function parse<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const d = (data as { detail?: unknown }).detail
@@ -80,11 +85,60 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, 
   return data as T
 }
 
+export const auth = {
+  sendOtp: (mobile: string, purpose: 'signup' | 'reset' = 'signup') =>
+    publicPost<{ sent: boolean; expires_in: number; dev_otp?: string }>('/api/auth/otp/send', { mobile, purpose }),
+  signup: (mobile: string, otp: string, name: string, mpin: string, language: 'en' | 'hi') =>
+    publicPost<Session>('/api/auth/signup', { mobile, otp, name, mpin, language }),
+  login: (mobile: string, mpin: string) => publicPost<Session>('/api/auth/login-mobile', { mobile, mpin }),
+  resetMpin: (mobile: string, otp: string, mpin: string) => publicPost<Session>('/api/auth/mpin/reset', { mobile, otp, mpin }),
+  me: () => request<{ sub: string; account?: Account }>('GET', '/api/auth/me'),
+  linkBusiness: (b: { business: string; category_key: string; city: string; sales_band: string; soundbox_id?: string }) =>
+    request<{ account: Account }>('POST', '/api/onboarding/business', b),
+  setLanguage: (language: 'en' | 'hi') => request<{ language: string }>('POST', '/api/me/language', { language }),
+  myData: () => request<Record<string, unknown>>('GET', '/api/me/data'),
+  erase: () => request<Record<string, unknown>>('POST', '/api/me/erase', {}),
+}
+
+/** Who acts: staff when the Risk Officer view is on; otherwise the data principal named in the call (own data). */
+function actor(path: string, body: unknown, as?: string): string {
+  if (as) return as
+  if (path.startsWith('/api/checkout/')) return 'consumer_arjun'  // the Checkout tab always acts as the consumer
+  if (currentRole === 'RISK_OFFICER') return STAFF
+  const b = (body ?? {}) as Record<string, unknown>
+  const inBody = ['merchant_id', 'user_id', 'subject_id'].map((k) => b[k]).find((v) => SUBJECTS.includes(v as never))
+  const inPath = SUBJECTS.find((s) => path.includes(`/${s}`) || path.includes(`=${s}`))
+  return (inBody as string | undefined) ?? inPath ?? currentMerchant
+}
+
+async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown, as?: string): Promise<T> {
+  if (session && !demoMode) {
+    const res = await fetch(path, {
+      method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    if (res.status === 401) { endSession(); onExpired?.() }
+    return parse<T>(res)
+  }
+  const who = actor(path, body, as)
+  const send = async () => fetch(path, {
+    method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await tokenFor(who)}` },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  let res = await send()
+  if (res.status === 401 && tokens.has(who)) {  // the server restarted with a new per-process key: log in again once
+    tokens.delete(who)
+    res = await send()
+  }
+  return parse<T>(res)
+}
+
 export const api = {
   personas: () => request<Persona[]>('GET', '/api/personas'),
   consent: (id: SubjectId) => request<ConsentStatus>('GET', `/api/consent/${id}`, undefined, id),
-  toggleConsent: (subject_id: SubjectId, action: 'grant' | 'revoke') =>  // only the principal's own token may do this
-    request<ConsentStatus>('POST', '/api/consent/toggle', { subject_id, action, notice_version: 'v1.0', language: 'en', channel: 'app' }, subject_id),
+  toggleConsent: (subject_id: SubjectId, action: 'grant' | 'revoke', language: 'en' | 'hi' = 'en') =>  // only the principal's own token may do this
+    request<ConsentStatus>('POST', '/api/consent/toggle', { subject_id, action, notice_version: 'v1.0', language, channel: 'app' }, subject_id),
 
   analyze: (id: MerchantId) => request<Analysis>('GET', `/api/merchant/${id}/analyze`),
   flexSim: (merchant_id: MerchantId, flex_pct: number, principal?: number, apr_pct?: number) =>

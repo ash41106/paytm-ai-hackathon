@@ -175,6 +175,24 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             UNIQUE (merchant_id, batch_date)
         );
+        CREATE TABLE IF NOT EXISTS app_users (
+            user_id TEXT PRIMARY KEY,
+            mobile TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            mpin_hash TEXT NOT NULL,
+            mpin_salt TEXT NOT NULL,
+            language TEXT NOT NULL DEFAULT 'hi',
+            business_json TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS otp_codes (
+            mobile TEXT PRIMARY KEY,
+            code_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            sent_count INTEGER NOT NULL DEFAULT 1,
+            window_start TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS ix_consumer_loans_user ON consumer_loans(user_id, status);
         -- the audit trail is append-only: block UPDATE and DELETE at the database level
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_logs
@@ -796,3 +814,108 @@ def review_stats() -> dict[str, Any]:
             "median_hours_to_resolve": round(med, 2) if med is not None else None,
             "definition": "referral rate = review cases / distinct merchants with an underwriting decision; "
                           "% cleared = CLEAR outcomes / resolved cases"}
+
+
+# ---------- self-serve accounts (mobile + OTP sign-up, MPIN login) ----------
+OTP_TTL_S = 300
+OTP_MAX_ATTEMPTS = 5
+OTP_MAX_SENDS_PER_HOUR = 5
+
+
+def _mpin_hash(mpin: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", mpin.encode(), bytes.fromhex(salt), 200_000).hex()
+
+
+def otp_issue(mobile: str) -> str | None:
+    """Store a hashed 6-digit OTP (5 min). Returns the code for the SMS gateway, or None when the hourly send cap is hit."""
+    import secrets
+    now = _now()
+    code = f"{secrets.randbelow(10**6):06d}"
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM otp_codes WHERE mobile = ?", (mobile,)).fetchone()
+        sent, start = 1, now
+        if r and (now - datetime.fromisoformat(r["window_start"])).total_seconds() < 3600:
+            if r["sent_count"] >= OTP_MAX_SENDS_PER_HOUR:
+                return None
+            sent, start = r["sent_count"] + 1, datetime.fromisoformat(r["window_start"])
+        c.execute("INSERT OR REPLACE INTO otp_codes VALUES (?,?,?,?,?,?)",
+                  (mobile, _sha(mobile + code), (now + timedelta(seconds=OTP_TTL_S)).isoformat(), 0, sent, start.isoformat()))
+    return code
+
+
+def otp_verify(mobile: str, code: str) -> str:
+    """'ok' (and the code is consumed), 'expired', 'invalid' or 'locked'."""
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM otp_codes WHERE mobile = ?", (mobile,)).fetchone()
+        if not r or datetime.fromisoformat(r["expires_at"]) < _now():
+            return "expired"
+        if r["attempts"] >= OTP_MAX_ATTEMPTS:
+            return "locked"
+        if not hmac.compare_digest(r["code_hash"], _sha(mobile + code)):
+            c.execute("UPDATE otp_codes SET attempts = attempts + 1 WHERE mobile = ?", (mobile,))
+            return "invalid"
+        c.execute("UPDATE otp_codes SET expires_at = ? WHERE mobile = ?", (_now().isoformat(), mobile))
+    return "ok"
+
+
+def user_create(mobile: str, name: str, mpin: str, language: str) -> dict[str, Any] | None:
+    salt = os.urandom(16).hex()
+    uid = "m_" + uuid.uuid4().hex[:12]
+    try:
+        with _lock, _conn() as c:
+            c.execute("INSERT INTO app_users (user_id, mobile, name, mpin_hash, mpin_salt, language, created_at) VALUES (?,?,?,?,?,?,?)",
+                      (uid, mobile, name, _mpin_hash(mpin, salt), salt, language, _now().isoformat()))
+    except sqlite3.IntegrityError:
+        return None
+    append_audit("ACCOUNT_CREATED", uid, decision="OK", details={"channel": "app"})
+    return user_get(uid)
+
+
+def _user_row(r: sqlite3.Row | None) -> dict[str, Any] | None:
+    if not r:
+        return None
+    d = {k: r[k] for k in ("user_id", "mobile", "name", "language", "created_at")}
+    d["business"] = json.loads(r["business_json"]) if r["business_json"] else None
+    return d
+
+
+def user_get(user_id: str) -> dict[str, Any] | None:
+    with _lock, _conn() as c:
+        return _user_row(c.execute("SELECT * FROM app_users WHERE user_id = ?", (user_id,)).fetchone())
+
+
+def user_by_mobile(mobile: str) -> dict[str, Any] | None:
+    with _lock, _conn() as c:
+        return _user_row(c.execute("SELECT * FROM app_users WHERE mobile = ?", (mobile,)).fetchone())
+
+
+def user_check_mpin(mobile: str, mpin: str) -> dict[str, Any] | None:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM app_users WHERE mobile = ?", (mobile,)).fetchone()
+    if not r or not hmac.compare_digest(r["mpin_hash"], _mpin_hash(mpin, r["mpin_salt"])):
+        return None
+    return _user_row(r)
+
+
+def user_set_mpin(mobile: str, mpin: str) -> bool:
+    salt = os.urandom(16).hex()
+    with _lock, _conn() as c:
+        n = c.execute("UPDATE app_users SET mpin_hash = ?, mpin_salt = ? WHERE mobile = ?", (_mpin_hash(mpin, salt), salt, mobile)).rowcount
+    return n > 0
+
+
+def user_set_business(user_id: str, business: dict[str, Any]) -> None:
+    with _lock, _conn() as c:
+        c.execute("UPDATE app_users SET business_json = ? WHERE user_id = ?", (json.dumps(business), user_id))
+    append_audit("BUSINESS_LINKED", user_id, decision="OK", details={"category": business.get("category_key")})
+
+
+def user_set_language(user_id: str, language: str) -> None:
+    with _lock, _conn() as c:
+        c.execute("UPDATE app_users SET language = ? WHERE user_id = ?", (language, user_id))
+
+
+def users_with_business() -> list[dict[str, Any]]:
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT * FROM app_users WHERE business_json IS NOT NULL").fetchall()
+    return [_user_row(r) for r in rows]

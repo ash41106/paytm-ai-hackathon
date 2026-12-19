@@ -5,8 +5,8 @@ import type { Kfs, KfsAcceptResult, LenderId, MerchantId } from '../api/types'
 import { Spinner } from './ui'
 import { CostCompare, ScenarioTable, TrustCharter } from './FlexParts'
 
-export default function KfsModal({ merchantId, lenderId, flexPct, amount, product = 'flex', onClose, onAccepted }: {
-  merchantId: MerchantId; lenderId: LenderId; flexPct: number | null; amount?: number; product?: 'flex' | 'bridge'
+export default function KfsModal({ merchantId, lenderId, flexPct, amount, product = 'flex', onClose, onAccepted, initialLang = 'en' }: {
+  merchantId: MerchantId; lenderId: LenderId; flexPct: number | null; amount?: number; product?: 'flex' | 'bridge'; initialLang?: 'en' | 'hi'
   onClose: () => void; onAccepted: () => void
 }) {
   const [kfs, setKfs] = useState<Kfs | null>(null)
@@ -14,7 +14,7 @@ export default function KfsModal({ merchantId, lenderId, flexPct, amount, produc
   const [ack, setAck] = useState(false)
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState<KfsAcceptResult | null>(null)
-  const [lang, setLang] = useState<'en' | 'hi'>('en')
+  const [lang, setLang] = useState<'en' | 'hi'>(initialLang)
 
   useEffect(() => {
     api.kfs(merchantId, lenderId, flexPct, lang, amount, product).then(setKfs).catch((e) => setErr(e instanceof ApiError ? e.message : String(e)))
@@ -88,6 +88,25 @@ export default function KfsModal({ merchantId, lenderId, flexPct, amount, produc
               </div>
             </div>
             <div className="mt-1 text-[11px] italic text-slate-400">{kfs.regulatory_basis}</div>
+
+            <div className="mt-4 rounded-2xl bg-gradient-to-br from-violet-50 to-pink-50 p-4 ring-1 ring-violet-100" data-testid="kfs-summary">
+              <div className="text-xs font-semibold uppercase tracking-wide text-violet-700">{lang === 'hi' ? 'छोटे में' : 'In short'}</div>
+              <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {([
+                  [lang === 'hi' ? 'लोन' : 'Loan', inr(kfs.loan.principal_inr)],
+                  [lang === 'hi' ? 'खाते में आएगा' : 'Comes to your bank', inr(kfs.loan.net_disbursed_inr)],
+                  [lang === 'hi' ? 'कुल चुकाना' : 'Total to repay', inr(kfs.loan.total_amount_payable_inr)],
+                  [lang === 'hi' ? 'कुल सालाना ख़र्च' : 'All-in yearly cost', `${kfs.loan.annual_percentage_rate_pct}%`],
+                ] as const).map(([k, v]) => (
+                  <div key={k}><div className="text-[11px] text-slate-500">{k}</div><div className="text-base font-semibold text-slate-900">{v}</div></div>
+                ))}
+              </div>
+              {kfs.repayment?.flex_edi_pct ? (
+                <div className="mt-3 text-xs text-slate-600">{lang === 'hi'
+                  ? `हर दिन की बिक्री का ${kfs.repayment.flex_edi_pct}% कटेगा। बिक्री नहीं तो उस दिन ₹0। 3 दिन में मुफ़्त रद्द कर सकते हैं।`
+                  : `${kfs.repayment.flex_edi_pct}% of each day's sales. No sales, ₹0 that day. Cancel free within 3 days.`}</div>
+              ) : null}
+            </div>
 
             <Section title={L('A', 'A. Loan details')}>
               <Grid rows={[

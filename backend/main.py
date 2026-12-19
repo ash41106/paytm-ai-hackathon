@@ -8,12 +8,12 @@ import uuid
 from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from functools import lru_cache
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 import bureau_stub
 import checkout_engine
@@ -23,7 +23,7 @@ import flex_edi_engine
 import kfs_engine
 import ladder_engine
 import unit_economics
-from data_generator import DAYS, PERSONAS, START_DATE, daily_settlements, get_transactions
+from data_generator import CATEGORY_SHAPES, DAYS, PERSONAS, START_DATE, daily_settlements, get_transactions, register_merchant
 from feature_engine import compute_features
 from forecast_engine import forecast_14d
 import forecast_engine
@@ -31,16 +31,33 @@ from fraud_graph import analyze_fraud
 from scorecard_ml import PD_CALIBRATION_MULT, apr_for, counterfactuals, decide, get_scorecard
 from security import (DEMO_PIN, DEMO_USERS, RateLimitMiddleware, SecurityHeadersMiddleware, check_owner, current_user,
                       issue_token, mask_upi, masked_profile, require_consent, require_role, require_staff, require_user,
-                      tokenize)
+                      mask_mobile, tokenize)
 
 MERCHANT_IDS = ("kirana_ramesh", "electronics_priya", "fraud_vikram")
-MerchantId = Literal["kirana_ramesh", "electronics_priya", "fraud_vikram"]
-SubjectId = Literal["kirana_ramesh", "electronics_priya", "fraud_vikram", "consumer_arjun"]
+
+
+def _known_merchant(v: str) -> str:
+    """Demo personas plus every self-serve merchant whose business is linked."""
+    if PERSONAS.get(v, {}).get("type") != "merchant":
+        raise ValueError("unknown merchant")
+    return v
+
+
+def _known_subject(v: str) -> str:
+    if v not in PERSONAS:
+        raise ValueError("unknown data principal")
+    return v
+
+
+MerchantId = Annotated[str, Field(max_length=40), AfterValidator(_known_merchant)]
+SubjectId = Annotated[str, Field(max_length=40), AfterValidator(_known_subject)]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    for u in db.users_with_business():  # self-serve merchants survive a restart
+        register_merchant(u["user_id"], _persona_profile(u))
     get_scorecard()  # train the model at startup
     for m in MERCHANT_IDS:  # warm the caches so the first demo click is instant
         analyze_fraud(m)
@@ -189,7 +206,7 @@ def _underwrite(mid: str) -> dict:
     return underwrite_profile(compute_features(mid), _with_review(mid, _demo_forced_review(mid, analyze_fraud(mid))))
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=512)
 def _history(mid: str) -> tuple[list[tuple], dict]:
     """Cleaned daily settlement series (dedupe, refund netting, outage days dropped) used by every replay."""
     days = [START_DATE + timedelta(days=i) for i in range(DAYS)]
@@ -240,7 +257,156 @@ def login(body: Login, request: Request):
 
 @app.get("/api/auth/me")
 def whoami(user: dict = Depends(require_user)):
-    return user
+    acct = db.user_get(user["sub"])
+    return user | ({"account": _account_view(acct)} if acct else {})
+
+
+# ---------- self-serve accounts: mobile + OTP sign-up, MPIN login, business onboarding ----------
+Mobile = Annotated[str, Field(pattern=r"^[6-9]\d{9}$")]
+
+
+class OtpSend(Strict):
+    mobile: Mobile
+    purpose: Literal["signup", "reset"] = "signup"
+
+
+class Signup(Strict):
+    mobile: Mobile
+    otp: str = Field(..., pattern=r"^\d{6}$")
+    name: str = Field(..., min_length=2, max_length=60, pattern=r"^[^<>{}]+$")
+    mpin: str = Field(..., pattern=r"^\d{4}$")
+    language: Literal["en", "hi"] = "hi"
+
+
+class MpinLogin(Strict):
+    mobile: Mobile
+    mpin: str = Field(..., pattern=r"^\d{4}$")
+
+
+class MpinReset(Strict):
+    mobile: Mobile
+    otp: str = Field(..., pattern=r"^\d{6}$")
+    mpin: str = Field(..., pattern=r"^\d{4}$")
+
+
+SALES_BANDS = {"lt50k": 35000, "50k_1l": 75000, "1l_3l": 180000, "3l_10l": 550000, "gt10l": 1200000}
+
+
+class BusinessLink(Strict):
+    business: str = Field(..., min_length=2, max_length=80, pattern=r"^[^<>{}]+$")
+    category_key: Literal["kirana", "food", "pharmacy", "clothing", "electronics", "services", "other"]
+    city: str = Field(..., min_length=2, max_length=60, pattern=r"^[^<>{}]+$")
+    sales_band: Literal["lt50k", "50k_1l", "1l_3l", "3l_10l", "gt10l"]
+    soundbox_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9-]{4,24}$")
+
+
+class LanguagePref(Strict):
+    language: Literal["en", "hi"]
+
+
+def _persona_profile(acct: dict) -> dict:
+    b = acct["business"]
+    return {"name": acct["name"], "business": b["business"], "city": b["city"], "category_key": b["category_key"],
+            "upi": f"{acct['user_id']}@paytm", "mobile": "+91" + acct["mobile"], "soundbox_id": b.get("soundbox_id"),
+            "monthly_sales": SALES_BANDS[b["sales_band"]], "self_serve": True}
+
+
+def _account_view(acct: dict) -> dict:
+    b = acct["business"]
+    return {"user_id": acct["user_id"], "name": acct["name"], "mobile_masked": mask_mobile("+91" + acct["mobile"]),
+            "language": acct["language"], "onboarded": b is not None,
+            "business": None if b is None else {**b, "category": CATEGORY_SHAPES[b["category_key"]]["label"]}}
+
+
+def _session(acct: dict) -> dict:
+    token = issue_token(acct["user_id"], "MERCHANT", acct["user_id"])
+    return {"access_token": token, "token_type": "bearer", "expires_in": 1800, "sub": acct["user_id"],
+            "role": "MERCHANT", "merchant_id": acct["user_id"], "account": _account_view(acct)}
+
+
+def _sandbox() -> bool:
+    return os.environ.get("PULSE_ENV", "demo").lower() != "production"
+
+
+@app.post("/api/auth/otp/send")
+def otp_send(body: OtpSend, request: Request):
+    """Sends a 6-digit OTP by SMS (gateway stub). Outside production the code is returned as `dev_otp` so the flow
+    can be tried without an SMS provider; in production it is only ever sent by SMS."""
+    exists = db.user_by_mobile(body.mobile) is not None
+    if body.purpose == "signup" and exists:
+        raise HTTPException(status_code=409, detail={"code": "ACCOUNT_EXISTS", "message": "This mobile number already has an account. Please log in."})
+    if body.purpose == "reset" and not exists:
+        raise HTTPException(status_code=404, detail={"code": "NO_ACCOUNT", "message": "No account for this mobile number."})
+    code = db.otp_issue(body.mobile)
+    if code is None:
+        raise HTTPException(status_code=429, detail="Too many OTPs for this number: try again in an hour", headers={"Retry-After": "3600"})
+    out = {"sent": True, "expires_in": db.OTP_TTL_S, "channel": "sms"}
+    if _sandbox():
+        out["dev_otp"] = code
+    return out
+
+
+def _check_otp(mobile: str, otp: str) -> None:
+    r = db.otp_verify(mobile, otp)
+    if r != "ok":
+        msg = {"expired": "OTP expired. Please request a new one.", "invalid": "Wrong OTP. Please check and try again.",
+               "locked": "Too many wrong attempts. Please request a new OTP."}[r]
+        raise HTTPException(status_code=400, detail={"code": f"OTP_{r.upper()}", "message": msg})
+
+
+@app.post("/api/auth/signup")
+def signup(body: Signup):
+    _check_otp(body.mobile, body.otp)
+    acct = db.user_create(body.mobile, body.name.strip(), body.mpin, body.language)
+    if acct is None:
+        raise HTTPException(status_code=409, detail={"code": "ACCOUNT_EXISTS", "message": "This mobile number already has an account. Please log in."})
+    return _session(acct)
+
+
+@app.post("/api/auth/login-mobile")
+def login_mobile(body: MpinLogin, request: Request):
+    """MPIN login for self-serve accounts, with the same per-number + IP progressive throttle as staff login."""
+    ip = request.client.host if request.client else "unknown"
+    key = "mob:" + body.mobile
+    wait_until = db.login_locked_until(key, ip)
+    if wait_until:
+        secs = max(1, int((datetime.fromisoformat(wait_until) - db._now()).total_seconds()) + 1)
+        raise HTTPException(status_code=429, detail=f"Too many wrong MPINs: try again in {secs} s", headers={"Retry-After": str(secs)})
+    acct = db.user_check_mpin(body.mobile, body.mpin)
+    if not acct:
+        r = db.login_failed(key, ip)
+        raise HTTPException(status_code=401, detail="Mobile number or MPIN is wrong" + (f". Next try in {r['delay_s']} s" if r["delay_s"] else ""))
+    db.login_succeeded(key, ip)
+    return _session(acct)
+
+
+@app.post("/api/auth/mpin/reset")
+def mpin_reset(body: MpinReset):
+    _check_otp(body.mobile, body.otp)
+    if not db.user_set_mpin(body.mobile, body.mpin):
+        raise HTTPException(status_code=404, detail={"code": "NO_ACCOUNT", "message": "No account for this mobile number."})
+    db.append_audit("MPIN_RESET", db.user_by_mobile(body.mobile)["user_id"], decision="OK")
+    return _session(db.user_by_mobile(body.mobile))
+
+
+@app.post("/api/onboarding/business")
+def onboarding_business(body: BusinessLink, user: dict = Depends(require_user)):
+    """Links the shop. In production this pulls the Soundbox settlement ledger for the linked device / UPI handle;
+    here a sandbox feed builds the 90-day history (see data_generator.register_merchant)."""
+    acct = db.user_get(user["sub"])
+    if not acct:
+        raise HTTPException(status_code=403, detail="Only a self-serve account can link a business")
+    db.user_set_business(acct["user_id"], body.model_dump())
+    acct = db.user_get(acct["user_id"])
+    register_merchant(acct["user_id"], _persona_profile(acct))
+    return {"account": _account_view(acct), "data_source": "sandbox_feed"}
+
+
+@app.post("/api/me/language")
+def set_language(body: LanguagePref, user: dict = Depends(require_user)):
+    if db.user_get(user["sub"]):
+        db.user_set_language(user["sub"], body.language)
+    return {"language": body.language}
 
 
 PUBLIC_PERSONA_FIELDS = ("name", "business", "city", "category", "type", "tagline", "soundbox_id")
@@ -991,6 +1157,9 @@ def me_data(user: dict = Depends(require_user)):
     sid = user.get("merchant_id")
     if not sid:
         raise HTTPException(status_code=400, detail="Staff accounts have no personal data record here")
+    if sid not in PERSONAS:  # self-serve account that has not linked a business yet
+        acct = db.user_get(sid)
+        return {"subject_id": sid, "account": _account_view(acct) if acct else None, "erased": db.is_erased(sid)}
     p = PERSONAS[sid]
     return {"subject_id": sid, "profile": {**masked_profile(p), **db.corrections(sid)}, "erased": db.is_erased(sid),
             **db.export_subject(sid, mask_upi(p["upi"]))}

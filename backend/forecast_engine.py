@@ -198,7 +198,7 @@ def forecast_from(s: pd.Series, df: pd.DataFrame, me: str, outage_dates: frozens
     }
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=512)
 def forecast_14d(persona_id: str) -> dict[str, Any]:
     daily = daily_settlements(persona_id)
     s = pd.Series(daily.values, index=pd.to_datetime(daily.index))

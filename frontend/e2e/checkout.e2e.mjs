@@ -22,7 +22,7 @@ const wait = (ms = 900) => p.waitForTimeout(ms)
 const has = async (id) => (await p.getByTestId(id).count()) > 0
 
 try {
-  await p.goto(URL)
+  await p.goto(URL + '/#/demo')
   await p.getByText('Checkout Credit').first().click(); await wait()
   check('header shows the consumer, not the merchant persona', await has('consumer-persona') && !(await has('merchant-persona')))
   const allow = p.getByText('Allow PulseCredit'); if (await allow.count()) { await allow.click(); await wait(1200) }

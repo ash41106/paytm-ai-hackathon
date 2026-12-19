@@ -1,6 +1,7 @@
 export type Role = 'MERCHANT' | 'RISK_OFFICER'
-export type MerchantId = 'kirana_ramesh' | 'electronics_priya' | 'fraud_vikram'
-export type SubjectId = MerchantId | 'consumer_arjun'
+/** demo personas ('kirana_ramesh' …) or a signed-up merchant ('m_…') */
+export type MerchantId = string
+export type SubjectId = string
 export type LenderId = 'hero_fincorp' | 'aditya_birla' | 'smfg_india'
 
 export interface Persona {
@@ -592,3 +593,9 @@ export interface Ladder {
   signals?: { gmv_growth_pct: number; soundbox_active_last_30: number; repayment_source: string }
 }
 export interface LadderPolicy { rungs: { rung: number; name: string; score_band: string; on_time_weeks: number; soundbox_active_min_of_30: number; gmv_growth_min_pct: number | null; growth_note: string | null }[] }
+
+export interface Account {
+  user_id: string; name: string; mobile_masked: string; language: 'en' | 'hi'; onboarded: boolean
+  business: { business: string; category_key: string; category: string; city: string; sales_band: string; soundbox_id: string | null } | null
+}
+export interface Session { access_token: string; expires_in: number; merchant_id: string; account: Account }

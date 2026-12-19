@@ -22,7 +22,7 @@
 <text x="24" y="136" fill="#9FB3D9" font-size="14">circular trading → BLOCK</text></g>
 <g transform="translate(1032,8)"><rect width="240" height="154" rx="18" fill="url(#c)" stroke="#00BAF2" stroke-opacity="0.35"/>
 <rect x="24" y="22" width="36" height="4" rx="2" fill="#00BAF2"/>
-<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">248</text>
+<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">259</text>
 <text x="24" y="112" fill="#7FE3FF" font-size="17" font-weight="600">tests passing</text>
 <text x="24" y="136" fill="#9FB3D9" font-size="14">+ smoke &amp; e2e: 0 failures</text></g>
 </svg>

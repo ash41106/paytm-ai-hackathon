@@ -9,7 +9,7 @@
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white">
   <img alt="XGBoost" src="https://img.shields.io/badge/XGBoost%20%2B%20SHAP-EB5E28?style=for-the-badge">
   <br>
-  <img alt="Tests" src="https://img.shields.io/badge/tests-248%20passing-2EA44F?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-259%20passing-2EA44F?style=flat-square">
   <img alt="Smoke + e2e" src="https://img.shields.io/badge/smoke%20%2B%20e2e-0%20failures-2EA44F?style=flat-square">
   <img alt="QA" src="https://img.shields.io/badge/independent%20QA-90%2B%20on%20every%20feature-00BAF2?style=flat-square">
   <img alt="RBI DLD 2025" src="https://img.shields.io/badge/RBI%20Digital%20Lending-2025%20aligned-002970?style=flat-square">
@@ -34,11 +34,39 @@
   <a href="#-run-it-in-60-seconds">Quick start</a>
 </p>
 
-<p align="center"><img src="docs/stats.svg" alt="7 to 0 EDI bounces, zero-fee Bridge, 20.27% all-in APR, fraud 82/100 blocked, 248 tests passing" width="100%"></p>
+<p align="center"><img src="docs/stats.svg" alt="7 to 0 EDI bounces, zero-fee Bridge, 20.27% all-in APR, fraud 82/100 blocked, 259 tests passing" width="100%"></p>
 
 <p align="center"><img src="docs/demo-tour.gif" alt="Guided demo tour" width="88%"></p>
 
 <br>
+
+## 📱 A real app, with the demo kept separate
+
+Anyone can **sign up and use PulseCredit as a merchant**: mobile + OTP, a 4-digit MPIN, shop details in four taps,
+plain-language data permission, and then the limit, loan, Bridge and ladder for **their own shop**. Everything is in **Hindi or
+English**, with one question per screen for first-time borrowers in tier-2/3 towns. The sample shops (Ramesh, Priya, Vikram, Arjun)
+and the risk/NBFC console live behind the **Try demo** button and a "Demo mode" banner.
+
+<table>
+<tr>
+<td width="50%"><b>Landing</b><br><img src="docs/screenshots/app-landing.png" alt="Landing page"></td>
+<td width="50%"><b>Home: your limit, your sales</b><br><img src="docs/screenshots/app-home.png" alt="Merchant home"></td>
+</tr>
+<tr>
+<td><b>Onboarding: tap, don't type</b><br><img src="docs/screenshots/app-onboarding.png" alt="Onboarding"></td>
+<td><b>Apply: amount, lender (cheapest first), then the KFS</b><br><img src="docs/screenshots/app-apply.png" alt="Apply"></td>
+</tr>
+</table>
+
+<p align="center"><img src="docs/screenshots/app-phone-hindi.png" alt="Phone, in Hindi" width="300"></p>
+
+| Journey | What happens |
+|---|---|
+| **Sign up** | Mobile → 6-digit OTP (hashed, 5-min, single-use, locks after 5 wrong tries; SMS gateway stub shows the code outside production) → name + MPIN (PBKDF2, weak PINs refused) |
+| **Onboard** | Shop name, type (7 icon tiles), city, sales band; optional Soundbox ID. A sandbox feed stands in for the Soundbox ledger and builds the 90-day history |
+| **Consent** | What we read, why, for how long, how to withdraw. Nothing is scored until the merchant says yes |
+| **Use** | Home (limit or what to improve, Bridge alert, 30-day sales) · Apply (amount slider, neutral lender list, plain "In short" box on the KFS, sign) · My loan · Grow limit · Profile (language, withdraw consent, download / delete data, log out) |
+| **Come back** | Mobile + MPIN with a progressive throttle; "Forgot MPIN" resets by OTP |
 
 ## 🎯 The problem
 
@@ -184,10 +212,10 @@ start.bat          :: Windows: creates the venv, installs dependencies, starts A
 
 | | |
 |---|---|
-| 🖥️ **App** | http://localhost:5173 |
+| 🖥️ **App** | http://localhost:5173 (sign up with any 10-digit mobile starting 6–9) · demo at `/#/demo` |
 | 📚 **API docs** | http://localhost:8000/docs |
 | 📅 **Reproducible numbers** | the start scripts pin `PULSE_DEMO_DATE=2026-12-19`, matching [`docs/demo_numbers.md`](docs/demo_numbers.md) |
-| ✅ **Checks** | `backend/.venv/Scripts/python -m pytest backend/tests -q` (248 tests) · `python smoke_test.py` · `node frontend/e2e/checkout.e2e.mjs` |
+| ✅ **Checks** | `backend/.venv/Scripts/python -m pytest backend/tests -q` (259 tests) · `python smoke_test.py` · `node frontend/e2e/checkout.e2e.mjs` · `node frontend/e2e/merchant.e2e.mjs` (full sign-up → loan journey) |
 
 ## 🔢 Numbers you can trust
 

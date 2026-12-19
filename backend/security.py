@@ -75,7 +75,7 @@ def tokenize(value: str) -> str:
 def masked_profile(p: dict) -> dict:
     out = dict(p)
     out["upi"] = mask_upi(p["upi"])
-    out["pan"] = mask_pan(p["pan"])
+    out["pan"] = mask_pan(p["pan"]) if p.get("pan") else None
     out["mobile"] = mask_mobile(p["mobile"])
     out["subject_token"] = tokenize(p["upi"])
     return out
