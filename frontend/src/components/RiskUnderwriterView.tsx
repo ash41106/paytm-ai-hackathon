@@ -450,14 +450,14 @@ function LadderPolicyAndDemo({ merchantId, onChanged }: { merchantId: MerchantId
       {msg && <div className="mb-2 text-xs text-slate-600">{msg}</div>}
       {p && (
         <table data-testid="ladder-policy" className="w-full text-left text-xs">
-          <thead className="text-[11px] uppercase text-slate-500"><tr><th>Rung</th><th>Uplift on policy limit</th><th>On-time weeks</th><th>Soundbox active /30</th><th>Sales growth</th><th>Score</th></tr></thead>
+          <thead className="text-[11px] uppercase text-slate-500"><tr><th>Rung</th><th>Score band (amount = band share × min(90d avg, 30d run-rate))</th><th>On-time weeks</th><th>Soundbox active /30</th><th>Sales growth</th></tr></thead>
           <tbody>{p.rungs.map((r) => (
-            <tr key={r.rung} className="border-t border-slate-100"><td className="py-1 font-semibold">{r.name}</td><td>+{r.uplift_pct}%</td><td>{r.on_time_weeks || '—'}</td>
-              <td>{r.soundbox_active_min_of_30 || '—'}</td><td>{r.gmv_growth_min_pct === null ? '—' : `≥ ${r.gmv_growth_min_pct}%`}</td><td>{r.score_min ?? '—'}</td></tr>))}
+            <tr key={r.rung} className="border-t border-slate-100"><td className="py-1 font-semibold">{r.name}</td><td>{r.score_band}</td><td>{r.on_time_weeks || '—'}</td>
+              <td>{r.soundbox_active_min_of_30 || '—'}</td><td>{r.gmv_growth_min_pct === null ? '—' : `≥ ${r.gmv_growth_min_pct}% (${r.growth_note})`}</td></tr>))}
           </tbody>
         </table>
       )}
-      <div className="mt-2 text-[11px] text-slate-500">Caps on every rung: 38% of monthly GMV (top policy band), ₹5 lakh, Flex affordability on 20%-lower sales, Paytm net per loan ≥ 0 (F8 base). Freeze on fraud review, a missed week in the last 2, or a crunch larger than the limit; downgrade one rung on 2+ missed weeks in 8 or bureau 90+ DPD.</div>
+      <div className="mt-2 text-[11px] text-slate-500">On-time week = ≥ 90% of the F3 plan's expected weekly repayment and carry-forward not rising. Caps: band share ≤ 38% × min(90-day average, 30-day run-rate); ₹5 lakh; Flex affordability on 20%-lower sales; Paytm net ≥ 0 under the F8 CFO plan. Pause (progress saved) on any forecast crunch, run-rate more than 20% below the 90-day average, fraud review, or a missed week in the last 2. Downgrade one rung on 2+ missed weeks in 8 or bureau 90+ DPD; it applies to the next draw only, never to a drawn balance. Growth is not used for seasonal merchants.</div>
     </Card>
   )
 }

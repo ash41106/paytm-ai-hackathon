@@ -581,11 +581,12 @@ export interface NudgeReport {
 }
 
 export interface LadderCriterion { id: string; label: string; current: number; target: number; met: boolean; progress_pct: number }
-export interface LadderRung { rung: number; name: string; uplift_pct: number; amount_inr: number; criteria: LadderCriterion[]; all_met: boolean; capped_by: string[] }
+export interface LadderRung { rung: number; name: string; amount_inr: number; band_floor: number | null; criteria: LadderCriterion[]; all_met: boolean; capped_by: string[]; uplift: boolean }
 export interface Ladder {
-  eligible: boolean; reason?: string; status?: 'ACTIVE' | 'FROZEN' | 'DOWNGRADED'; status_reasons?: string[]
+  eligible: boolean; reason?: string; status?: 'ACTIVE' | 'PAUSED' | 'DOWNGRADED'; status_reasons?: string[]
+  basis?: { avg90_monthly_inr: number; runrate30_monthly_inr: number; conservative_basis_inr: number; seasonal_merchant: boolean; growth_note: string }
   on_time_streak_weeks?: number; current: { rung: number; name: string; amount_inr: number } | null; next: LadderRung | null
-  rungs: LadderRung[]; headline?: string | null; rules?: { freeze: string; downgrade: string; caps: string }
+  rungs: LadderRung[]; headline?: string | null; rules?: { pause: string; downgrade: string; caps: string }
   signals?: { gmv_growth_pct: number; soundbox_active_last_30: number; repayment_source: string }
 }
-export interface LadderPolicy { rungs: { rung: number; name: string; uplift_pct: number; on_time_weeks: number; soundbox_active_min_of_30: number; gmv_growth_min_pct: number | null; score_min: number | null }[] }
+export interface LadderPolicy { rungs: { rung: number; name: string; score_band: string; on_time_weeks: number; soundbox_active_min_of_30: number; gmv_growth_min_pct: number | null; growth_note: string | null }[] }

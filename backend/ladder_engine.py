@@ -1,46 +1,63 @@
-"""Credit Limit Ladder: a transparent, earned step-up on top of the policy limit (the "keep using" engine).
+"""Credit Limit Ladder: a transparent, earned step-up so merchants keep using (and trusting) the credit.
 
-Rungs are uplifts on the merchant's BASE policy limit (score band × monthly GMV, see scorecard_ml.POLICY):
-    Entry   ×1.00  approved today (what the offers show)
-    Trusted ×1.15  4 on-time Flex weeks + Soundbox active ≥ 24 of the last 30 days
-    Proven  ×1.30  8 on-time weeks + GMV growth ≥ 0% (last 30 vs prior 30 days) + active ≥ 26/30
-    Anchor  ×1.50  12 on-time weeks + GMV growth ≥ +5% + score ≥ 720
-Every rung is capped by: the top policy share of monthly GMV (38%), the ₹5 lakh policy maximum, affordability (the Flex
-plan at 15% must still repay inside 180 days on sales 20% lower) and economics (Paytm net per loan ≥ 0 at the F8 base
-case). Amounts are rounded DOWN to ₹5,000. An "on-time week" comes from the real collections ledger (F3): money was
-collected, no backup-mandate trigger, carried-forward ≤ 2 × the carry trigger.
-Freeze (no step-up) on: fraud REFER, a missed week in the last 2, or a forecast crunch bigger than the whole limit.
-Downgrade one rung on: 2+ missed weeks in the last 8, or a bureau 90+ DPD flag.
+Rungs (Entry is the approved policy limit, i.e. what the offers show):
+    Entry    approved today
+    Trusted  4 on-time weeks + Soundbox active ≥ 24/30 + score in the NEXT policy band
+    Proven   8 on-time weeks + active ≥ 26/30 + score two bands up + sales growth ≥ 0% (non-seasonal merchants only)
+    Anchor   12 on-time weeks + score in the top band (750+) + sales growth ≥ 5% (non-seasonal only)
+Amount of a rung = the score band it requires (its share of monthly GMV, at most 38%) × a CONSERVATIVE sales basis:
+    basis = min(90-day average monthly sales, last-30-day run-rate)    (no year-on-year data: no seasonal uplift)
+so a rung never exceeds the share of the band the merchant's score qualifies for, and never outruns current sales.
+Further caps: ₹5 lakh; Flex affordability (15% repays within 180 days on 20%-lower sales); economics (Paytm net ≥ 0
+under the F8 CFO plan: PD ×3, LGD 70%, no Flex credit). Rounded down to ₹5,000.
+On-time week (from the F3 collections ledger): collected ≥ 90% of the expected weekly deduction from the F3 plan AND
+the carried-forward balance did not rise over the week.
+PAUSE (no step-up, progress saved): any forecast crunch, a run-rate more than 20% below the 90-day average, a fraud
+review, or a missed week in the last 2. DOWNGRADE one rung: 2+ missed weeks in the last 8, or a bureau 90+ DPD flag.
+A downgrade applies to the NEXT draw only, never to a balance already drawn.
+Growth for seasonal merchants (volatility index > 0.6) is NOT used: 90 days cannot separate season from trend, so the
+score band decides instead.
 """
 from __future__ import annotations
 
 import math
 from typing import Any, Callable
 
+BANDS = [(750, 0.38), (720, 0.32), (680, 0.28), (640, 0.24), (600, 0.20)]  # = scorecard_ml.POLICY.limit_bands
 RUNGS = [
-    {"rung": 0, "name": "Entry", "mult": 1.00, "weeks": 0, "active_min": 0, "growth_min": None, "score_min": None},
-    {"rung": 1, "name": "Trusted", "mult": 1.15, "weeks": 4, "active_min": 24, "growth_min": None, "score_min": None},
-    {"rung": 2, "name": "Proven", "mult": 1.30, "weeks": 8, "active_min": 26, "growth_min": 0.0, "score_min": None},
-    {"rung": 3, "name": "Anchor", "mult": 1.50, "weeks": 12, "active_min": 26, "growth_min": 5.0, "score_min": 720},
+    {"rung": 0, "name": "Entry", "bands_up": 0, "weeks": 0, "active_min": 0, "growth_min": None},
+    {"rung": 1, "name": "Trusted", "bands_up": 1, "weeks": 4, "active_min": 24, "growth_min": None},
+    {"rung": 2, "name": "Proven", "bands_up": 2, "weeks": 8, "active_min": 26, "growth_min": 0.0},
+    {"rung": 3, "name": "Anchor", "bands_up": 9, "weeks": 12, "active_min": 26, "growth_min": 5.0},
 ]
-TOP_GMV_SHARE = 0.38
-MAX_LIMIT = 500_000
-STEP = 5000
-WEEK_BATCHES = 6          # T+1 payout batches per week (no Sunday payouts)
-CARRY_OK = 2 * 150.0
+TOP_SHARE, MAX_LIMIT, STEP = 0.38, 500_000, 5000
+WEEK_BATCHES = 6
+ON_TIME_RATIO = 0.90
+RUNRATE_DROP = 0.20
 
 
-def weeks_from_ledger(rows: list[dict]) -> list[dict]:
-    """Group collection-ledger rows (oldest first) into weeks and judge each one."""
+def band_index(score: int) -> int:
+    for i, (lo, _) in enumerate(BANDS):
+        if score >= lo:
+            return i
+    return len(BANDS) - 1
+
+
+def weeks_from_ledger(rows: list[dict], expected_week_inr: float | None = None) -> list[dict]:
+    """Weeks of the collections ledger (oldest first). On time = collected ≥ 90% of the expected weekly deduction (F3 plan)
+    and the carry-forward balance did not rise during the week."""
     out = []
     for i in range(0, len(rows) - len(rows) % WEEK_BATCHES, WEEK_BATCHES):
         w = rows[i:i + WEEK_BATCHES]
-        sales = sum(r["net_settlement_inr"] for r in w)
         coll = sum(r["deduction_inr"] for r in w)
-        carry = max(r["carried_forward_inr"] for r in w)
-        on_time = (coll > 0 or sales == 0) and carry <= CARRY_OK
+        carry_start = rows[i - 1]["carried_forward_inr"] if i else 0.0
+        carry_end = w[-1]["carried_forward_inr"]
+        exp = expected_week_inr or 0.0
+        progress = coll / exp if exp else (1.0 if coll > 0 else 0.0)
+        on_time = progress >= ON_TIME_RATIO and carry_end <= carry_start + 1.0
         out.append({"from": w[0]["batch_date"], "to": w[-1]["batch_date"], "collected_inr": round(coll, 2),
-                    "max_carry_inr": round(carry, 2), "on_time": on_time, "had_sales": sales > 0})
+                    "expected_inr": round(exp, 2), "progress_pct": round(progress * 100, 1),
+                    "carry_start_inr": round(carry_start, 2), "carry_end_inr": round(carry_end, 2), "on_time": on_time})
     return out
 
 
@@ -53,105 +70,108 @@ def streak(weeks: list[dict]) -> int:
     return n
 
 
-def _cap(base: float, mult: float, monthly_gmv: float, afford_ok: Callable[[float], bool],
-         econ_ok: Callable[[float], bool]) -> tuple[int, list[str]]:
-    want = base * mult
-    caps = {"policy share (38% of monthly GMV)": TOP_GMV_SHARE * monthly_gmv, "policy maximum": MAX_LIMIT}
-    amt = min([want] + list(caps.values()))
-    binding = [k for k, v in caps.items() if v <= want]
-    amt = math.floor(amt / STEP) * STEP
-    while amt > base and not (afford_ok(amt) and econ_ok(amt)):
-        if "affordability / economics" not in binding:
-            binding.append("affordability / economics")
-        amt -= STEP
-    return int(max(amt, base)), binding
-
-
-def ladder(base_limit: int, decision: str, score: int, monthly_gmv: float, weeks: list[dict], growth_pct: float,
-           active_30: int, crunch_gap: float, refer: bool, bureau_dpd: bool,
-           afford_ok: Callable[[float], bool], econ_ok: Callable[[float], bool]) -> dict[str, Any]:
+def ladder(base_limit: int, decision: str, score: int, avg90_monthly: float, runrate30_monthly: float,
+           weeks: list[dict], growth_pct: float, seasonal: bool, active_30: int, crunch: bool, refer: bool,
+           bureau_dpd: bool, afford_ok: Callable[[float], bool], econ_ok: Callable[[float], bool]) -> dict[str, Any]:
     if base_limit <= 0 or decision not in ("AUTO_APPROVED", "APPROVED_FLEX_EDI", "APPROVED_STARTER"):
         return {"eligible": False, "reason": "No approved limit yet: the ladder starts after the first approval.",
                 "rungs": [], "current": None, "next": None}
+    basis = min(avg90_monthly, runrate30_monthly)
+    own = band_index(score)
     st = streak(weeks)
-    missed_recent = sum(1 for w in weeks[-2:] if not w["on_time"])
-    missed_8 = sum(1 for w in weeks[-8:] if not w["on_time"])
     rungs = []
     for r in RUNGS:
-        amt, binding = _cap(base_limit, r["mult"], monthly_gmv, afford_ok, econ_ok) if r["rung"] else (base_limit, [])
-        crit = []
-        if r["weeks"]:
-            crit.append({"id": "on_time_weeks", "label": f"{r['weeks']} on-time Flex repayment weeks in a row",
-                         "current": st, "target": r["weeks"], "met": st >= r["weeks"],
-                         "progress_pct": round(min(100.0, st / r["weeks"] * 100), 1)})
-        if r["active_min"]:
-            crit.append({"id": "soundbox_active", "label": f"Soundbox active ≥ {r['active_min']} of the last 30 days",
-                         "current": active_30, "target": r["active_min"], "met": active_30 >= r["active_min"],
-                         "progress_pct": round(min(100.0, active_30 / r["active_min"] * 100), 1)})
-        if r["growth_min"] is not None:
-            crit.append({"id": "gmv_growth", "label": f"UPI sales growth ≥ {r['growth_min']:g}% (last 30 vs prior 30 days)",
-                         "current": round(growth_pct, 1), "target": r["growth_min"], "met": growth_pct >= r["growth_min"],
-                         "progress_pct": 100.0 if growth_pct >= r["growth_min"] else 0.0})
-        if r["score_min"]:
-            crit.append({"id": "score", "label": f"PulseCredit score ≥ {r['score_min']}", "current": score,
-                         "target": r["score_min"], "met": score >= r["score_min"],
-                         "progress_pct": round(min(100.0, score / r["score_min"] * 100), 1)})
-        rungs.append({"rung": r["rung"], "name": r["name"], "uplift_pct": round((r["mult"] - 1) * 100),
-                      "amount_inr": amt, "criteria": crit, "all_met": all(c["met"] for c in crit),
-                      "capped_by": binding})
+        bi = max(0, own - r["bands_up"])
+        lo, share = BANDS[bi]
+        crit, capped = [], []
+        if r["rung"] == 0:
+            amt = base_limit
+        else:
+            raw = min(share, TOP_SHARE) * basis
+            amt = math.floor(min(raw, MAX_LIMIT) / STEP) * STEP
+            capped.append(f"score band {lo}+ ({share:.0%} of monthly sales) × conservative sales basis ₹{basis:,.0f}/month")
+            while amt > base_limit and not (afford_ok(amt) and econ_ok(amt)):
+                if "affordability / CFO-plan economics" not in capped:
+                    capped.append("affordability / CFO-plan economics")
+                amt -= STEP
+            amt = max(int(amt), base_limit)  # a rung never shows less than the limit already approved
+            crit.append({"id": "on_time_weeks", "label": f"{r['weeks']} on-time weeks in a row (≥ 90% of the expected "
+                         f"repayment, carry-forward not rising)", "current": st, "target": r["weeks"],
+                         "met": st >= r["weeks"], "progress_pct": round(min(100.0, st / r["weeks"] * 100), 1)})
+            if r["active_min"]:
+                crit.append({"id": "soundbox_active", "label": f"Soundbox active ≥ {r['active_min']} of the last 30 days",
+                             "current": active_30, "target": r["active_min"], "met": active_30 >= r["active_min"],
+                             "progress_pct": round(min(100.0, active_30 / r["active_min"] * 100), 1)})
+            crit.append({"id": "score_band", "label": f"PulseCredit score ≥ {lo} (band {lo}+)", "current": score,
+                         "target": lo, "met": score >= lo, "progress_pct": round(min(100.0, score / lo * 100), 1)})
+            if r["growth_min"] is not None and not seasonal:
+                crit.append({"id": "gmv_growth", "label": f"Sales growth ≥ {r['growth_min']:g}% (last 30 vs prior 30 days)",
+                             "current": round(growth_pct, 1), "target": r["growth_min"], "met": growth_pct >= r["growth_min"],
+                             "progress_pct": 100.0 if growth_pct >= r["growth_min"] else 0.0})
+        rungs.append({"rung": r["rung"], "name": r["name"], "amount_inr": int(amt), "band_floor": lo if r["rung"] else None,
+                      "criteria": crit, "all_met": all(c["met"] for c in crit), "capped_by": capped,
+                      "uplift": amt > base_limit})
     earned = 0
     for r in rungs[1:]:
-        if r["all_met"]:
+        if r["all_met"] and r["amount_inr"] > rungs[earned]["amount_inr"]:
             earned = r["rung"]
-        else:
+        elif not r["all_met"]:
             break
+    missed_recent = sum(1 for w in weeks[-2:] if not w["on_time"])
+    missed_8 = sum(1 for w in weeks[-8:] if not w["on_time"])
     status, why = "ACTIVE", []
     if bureau_dpd or missed_8 >= 2:
         status = "DOWNGRADED"
         why.append("2+ missed weeks in the last 8" if missed_8 >= 2 else "bureau 90+ DPD flag")
         earned = max(0, earned - 1)
-    frozen_reasons = []
+    pause = []
+    if crunch:
+        pause.append("a cash crunch is forecast in the next 14 days")
+    if runrate30_monthly < (1 - RUNRATE_DROP) * avg90_monthly:
+        pause.append(f"sales over the last 30 days are {100 * (1 - runrate30_monthly / avg90_monthly):.0f}% below the 90-day average")
     if refer:
-        frozen_reasons.append("account under fraud review")
+        pause.append("the account is under fraud review")
     if missed_recent:
-        frozen_reasons.append("a missed repayment week in the last 2 weeks")
-    if crunch_gap > base_limit:
-        frozen_reasons.append("a forecast cash crunch larger than the whole limit (more credit would not be affordable)")
-    if frozen_reasons and status == "ACTIVE":
-        status = "FROZEN"
-    why += frozen_reasons
+        pause.append("a missed repayment week in the last 2 weeks")
+    if pause and status == "ACTIVE":
+        status = "PAUSED"
+    why += pause
     current = rungs[earned]
-    nxt = rungs[earned + 1] if earned + 1 < len(rungs) else None
-    headline = None
-    if nxt and status == "ACTIVE":
-        if nxt["amount_inr"] <= current["amount_inr"]:
-            headline = (f"You are at the policy ceiling for your sales ({', '.join(nxt['capped_by']) or 'caps'}); "
-                        f"the next rung grows with your monthly UPI sales.")
-        else:
-            missing = [c for c in nxt["criteria"] if not c["met"]]
-            parts = []
-            for c in missing:
-                if c["id"] == "on_time_weeks":
-                    parts.append(f"{c['target'] - c['current']} more week(s) of on-time repayment")
-                elif c["id"] == "soundbox_active":
-                    parts.append(f"{c['target'] - c['current']} more active Soundbox day(s) in 30")
-                elif c["id"] == "gmv_growth":
-                    parts.append(f"sales growth of {c['target']:g}% or more")
-                else:
-                    parts.append(f"score {c['target']}+")
-            headline = f"{' + '.join(parts) or 'All criteria met'} → ₹{nxt['amount_inr']:,} ({nxt['name']})"
-    elif status != "ACTIVE":
-        headline = f"Ladder {status.lower()}: {'; '.join(why)}. It resumes automatically once the condition clears."
-    return {"eligible": True, "status": status, "status_reasons": why, "on_time_streak_weeks": st,
-            "weeks": weeks[-12:], "current": {k: current[k] for k in ("rung", "name", "amount_inr")},
-            "next": nxt, "rungs": rungs, "headline": headline,
-            "rules": {"freeze": "Fraud review, a missed week in the last 2, or a forecast crunch > the whole limit: no step-up.",
-                      "downgrade": "2+ missed weeks in the last 8, or a bureau 90+ DPD flag: down one rung.",
-                      "caps": "38% of monthly GMV (top policy band), ₹5 lakh maximum, Flex affordability on 20%-lower sales, "
-                              "and Paytm net per loan ≥ 0 at the unit-economics base case."}}
+    nxt = next((r for r in rungs[earned + 1:]), None)
+    if status == "PAUSED":
+        headline = f"Paused while sales recover; progress saved ({st} on-time week(s) kept). Why: {'; '.join(pause)}."
+    elif status == "DOWNGRADED":
+        headline = (f"Stepped down one rung ({'; '.join(why)}). This applies to your NEXT draw only, never to the "
+                    f"balance you already drew.")
+    elif nxt is None:
+        headline = "Top rung reached."
+    elif not nxt["uplift"]:
+        headline = (f"No step-up available yet: {nxt['name']} is capped by {'; '.join(nxt['capped_by'])}. "
+                    f"Higher sales or a higher score band raise it.")
+    else:
+        missing = [c for c in nxt["criteria"] if not c["met"]]
+        parts = [f"{c['target'] - c['current']} more on-time week(s)" if c["id"] == "on_time_weeks" else
+                 f"{c['target'] - c['current']} more active day(s)" if c["id"] == "soundbox_active" else
+                 f"score {c['target']}+" if c["id"] == "score_band" else f"sales growth ≥ {c['target']:g}%" for c in missing]
+        headline = f"{' + '.join(parts) or 'All criteria met'} → ₹{nxt['amount_inr']:,} ({nxt['name']})"
+    return {"eligible": True, "status": status, "status_reasons": why, "on_time_streak_weeks": st, "weeks": weeks[-12:],
+            "current": {k: current[k] for k in ("rung", "name", "amount_inr")}, "next": nxt, "rungs": rungs,
+            "headline": headline,
+            "basis": {"avg90_monthly_inr": round(avg90_monthly, 2), "runrate30_monthly_inr": round(runrate30_monthly, 2),
+                      "conservative_basis_inr": round(basis, 2), "seasonal_merchant": seasonal,
+                      "growth_note": ("Growth not used: seasonal merchant and no year-on-year data; the score band decides."
+                                      if seasonal else "Growth = last 30 vs prior 30 days (non-seasonal merchant).")},
+            "rules": {"pause": "Any forecast crunch, sales run-rate > 20% below the 90-day average, fraud review, or a "
+                               "missed week in the last 2: no step-up, progress saved.",
+                      "downgrade": "2+ missed weeks in the last 8 or a bureau 90+ DPD flag: down one rung, applied to the "
+                                   "NEXT draw only, never to a balance already drawn.",
+                      "caps": "Rung = its required score band's share (≤ 38%) × min(90-day avg, 30-day run-rate) monthly "
+                              "sales; ≤ ₹5 lakh; Flex affordability on 20%-lower sales; Paytm net ≥ 0 under the F8 CFO plan."}}
 
 
 def policy_table() -> list[dict[str, Any]]:
-    return [{"rung": r["rung"], "name": r["name"], "uplift_pct": round((r["mult"] - 1) * 100), "on_time_weeks": r["weeks"],
-             "soundbox_active_min_of_30": r["active_min"], "gmv_growth_min_pct": r["growth_min"], "score_min": r["score_min"]}
+    return [{"rung": r["rung"], "name": r["name"], "score_band": "own" if r["bands_up"] == 0 else
+             ("top (750+)" if r["bands_up"] >= 4 else f"+{r['bands_up']} band(s)"), "on_time_weeks": r["weeks"],
+             "soundbox_active_min_of_30": r["active_min"],
+             "gmv_growth_min_pct": r["growth_min"], "growth_note": "non-seasonal merchants only" if r["growth_min"] is not None else None}
             for r in RUNGS]

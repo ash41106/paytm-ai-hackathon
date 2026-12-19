@@ -14,7 +14,7 @@ export default function LadderCard({ merchantId, tick }: { merchantId: MerchantI
   }, [merchantId, tick])
   if (err) return <Card title="Credit Limit Ladder" icon={<TrendingUp className="h-4 w-4 text-cyan" />}><div className="text-xs text-bad">{err}</div></Card>
   if (!l || !l.eligible) return null
-  const tone = l.status === 'ACTIVE' ? 'ok' : l.status === 'FROZEN' ? 'warn' : 'bad'
+  const tone = l.status === 'ACTIVE' ? 'ok' : l.status === 'PAUSED' ? 'warn' : 'bad'
   return (
     <Card title="Credit Limit Ladder" icon={<TrendingUp className="h-4 w-4 text-cyan" />} right={<Badge tone={tone}>{l.status}</Badge>}>
       <ol data-testid="ladder" className="flex gap-1">
@@ -35,7 +35,8 @@ export default function LadderCard({ merchantId, tick }: { merchantId: MerchantI
           ))}
         </ul>
       )}
-      {l.rules && <div className="mt-2 text-[11px] text-slate-500">Freeze: {l.rules.freeze} Downgrade: {l.rules.downgrade} Caps: {l.rules.caps}</div>}
+      {l.basis && <div className="mt-2 text-[11px] text-slate-600">Sales basis: min(90-day avg ₹{Math.round(l.basis.avg90_monthly_inr).toLocaleString('en-IN')}, 30-day run-rate ₹{Math.round(l.basis.runrate30_monthly_inr).toLocaleString('en-IN')}) per month. {l.basis.growth_note}</div>}
+      {l.rules && <div className="mt-1 text-[11px] text-slate-500">Pause: {l.rules.pause} Downgrade: {l.rules.downgrade} Caps: {l.rules.caps}</div>}
       {l.signals && <div className="text-[11px] text-slate-400">Sales growth {l.signals.gmv_growth_pct}% · Soundbox active {l.signals.soundbox_active_last_30}/30 · repayments from the {l.signals.repayment_source}</div>}
     </Card>
   )

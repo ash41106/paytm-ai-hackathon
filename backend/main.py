@@ -870,27 +870,33 @@ def _ladder(merchant_id: str) -> dict:
     hist = _settlements(merchant_id)
     last30, prev30 = sum(hist[-30:]), sum(hist[-60:-30])
     growth = (last30 / prev30 - 1) * 100 if prev30 else 0.0
+    avg90_monthly = sum(hist) / len(hist) * 30 if hist else 0.0
     active30 = sum(1 for v in hist[-30:] if v > 0)
     fc = forecast_14d(merchant_id)
     apr = uw["apr"] or apr_for(uw["score"]["score"])
     stressed = [v * 0.8 for v in hist]
-    econ = main_econ_defaults()
+    cfo = {**main_econ_defaults(), **unit_economics.CFO_PLAN, "band_mix": unit_economics.DEFAULT_BAND_MIX}
 
     def afford_ok(amt: float) -> bool:
         return not flex_edi_engine.plan(stressed, amt, apr, flex_edi_engine.FLEX_MAX)["hits_max_tenure"]
 
-    def econ_ok(amt: float) -> bool:
-        m = unit_economics.model({**econ, "avg_loan_ticket_inr": amt, "band_mix": unit_economics.DEFAULT_BAND_MIX},
-                                 get_scorecard().pd_at)
-        return m["an"]["net"] >= 0
+    def econ_ok(amt: float) -> bool:  # gate on the F8 CFO plan (PD ×3, LGD 70%, no Flex credit), not the base case
+        return unit_economics.model({**cfo, "avg_loan_ticket_inr": amt}, get_scorecard().pd_at)["an"]["net"] >= 0
 
-    weeks = ladder_engine.weeks_from_ledger(db.list_collections(merchant_id))
-    out = ladder_engine.ladder(uw["limit"], uw["decision"], uw["score"]["score"], uw["features"]["monthly_gmv"], weeks,
-                               growth, active30, fc["crunch_gap_inr"] if fc.get("crunch_detected") else 0.0,
-                               bool(uw["fraud"].get("refer_for_review")), bool(uw["bureau"].get("dpd90_last_12m")),
-                               afford_ok, econ_ok)
+    sanction = db.active_sanction(merchant_id)
+    expected_week = None
+    if uw["limit"] > 0:  # expected weekly deduction from the F3 plan of the current loan / limit
+        sim = _flex(merchant_id, uw)
+        expected_week = sim["avg_flex_deduction"] * 7
+    weeks = ladder_engine.weeks_from_ledger(db.list_collections(merchant_id), expected_week)
+    out = ladder_engine.ladder(uw["limit"], uw["decision"], uw["score"]["score"], avg90_monthly, last30,
+                               weeks, growth, uw["features"]["cashflow_volatility_index"] > 0.6, active30,
+                               bool(fc.get("crunch_detected")), bool(uw["fraud"].get("refer_for_review")),
+                               bool(uw["bureau"].get("dpd90_last_12m")), afford_ok, econ_ok)
     out["signals"] = {"gmv_growth_pct": round(growth, 1), "soundbox_active_last_30": active30,
-                      "repayment_source": "Flex collections ledger (F3); run the modelled collections to see progress"}
+                      "expected_weekly_repayment_inr": round(expected_week, 2) if expected_week else None,
+                      "active_loan": bool(sanction),
+                      "repayment_source": "Flex collections ledger (F3) vs the F3 plan's expected weekly deduction"}
     return out
 
 

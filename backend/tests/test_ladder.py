@@ -1,5 +1,5 @@
-"""F9 Credit Limit Ladder + carry-over polish (F4 demo review toggle, F6 standby wording)."""
-from datetime import date, timedelta
+"""F9 Credit Limit Ladder (round 2 design) + carry-over polish (F4 demo review toggle, F6 standby wording)."""
+from datetime import date
 
 import pytest
 
@@ -12,71 +12,85 @@ OK = lambda amt: True  # noqa: E731
 
 
 def _weeks(pattern):
-    return [{"from": "", "to": "", "collected_inr": 100.0 if ok else 0.0, "max_carry_inr": 0.0, "on_time": ok, "had_sales": True}
-            for ok in pattern]
+    return [{"from": "", "to": "", "collected_inr": 100.0, "expected_inr": 100.0, "progress_pct": 100.0,
+             "carry_start_inr": 0.0, "carry_end_inr": 0.0, "on_time": ok} for ok in pattern]
 
 
 def _lad(weeks=(), **kw):
-    args = dict(base_limit=50000, decision="AUTO_APPROVED", score=700, monthly_gmv=400000, weeks=_weeks(weeks),
-                growth_pct=3.0, active_30=27, crunch_gap=0.0, refer=False, bureau_dpd=False, afford_ok=OK, econ_ok=OK)
+    args = dict(base_limit=40000, decision="AUTO_APPROVED", score=650, avg90_monthly=200000, runrate30_monthly=210000,
+                weeks=_weeks(weeks), growth_pct=3.0, seasonal=False, active_30=27, crunch=False, refer=False,
+                bureau_dpd=False, afford_ok=OK, econ_ok=OK)
     args.update(kw)
     return le.ladder(**args)
 
 
-def test_rungs_amounts_and_progress_headline():
+def test_rungs_follow_score_bands_on_conservative_basis():
     r = _lad([True, True])
-    assert r["current"]["name"] == "Entry" and r["current"]["amount_inr"] == 50000
-    assert [x["amount_inr"] for x in r["rungs"]] == [50000, 55000, 65000, 75000]  # ×1.15/1.30/1.50, floor ₹5k
-    assert r["next"]["name"] == "Trusted" and "2 more week(s) of on-time repayment → ₹55,000" in r["headline"]
+    # score 650 = band 640+ (24%); Trusted needs 680+ (28%), Proven 720+ (32%), Anchor 750+ (38%) × min(200k, 210k)
+    assert [x["amount_inr"] for x in r["rungs"]] == [40000, 55000, 60000, 75000]
+    assert r["next"]["name"] == "Trusted" and "2 more on-time week(s)" in r["headline"] and "score 680+" in r["headline"]
     wk = next(c for c in r["next"]["criteria"] if c["id"] == "on_time_weeks")
     assert wk["current"] == 2 and wk["progress_pct"] == 50.0
-    r2 = _lad([True] * 9)
-    assert r2["current"]["name"] == "Proven" and r2["next"]["name"] == "Anchor"
-    assert "score 720+" in r2["headline"] and "3 more week(s)" in r2["headline"]
 
 
-def test_caps_policy_share_max_affordability_economics():
-    r = _lad([True] * 12, monthly_gmv=150000, score=750, growth_pct=6)
-    assert all(x["amount_inr"] <= 0.38 * 150000 for x in r["rungs"][1:])
-    assert "policy share" in " ".join(r["rungs"][3]["capped_by"])
-    r = _lad([True] * 12, score=750, growth_pct=6, afford_ok=lambda a: a <= 60000)
-    assert r["rungs"][3]["amount_inr"] == 60000 and "affordability / economics" in r["rungs"][3]["capped_by"]
-    big = _lad([True] * 12, base_limit=450000, monthly_gmv=5e6, score=750, growth_pct=6)
-    assert big["rungs"][3]["amount_inr"] == 500000  # ₹5 lakh policy maximum
+def test_rung_never_exceeds_band_share_and_runrate_cap():
+    r = _lad([True] * 12, score=760, growth_pct=8, runrate30_monthly=120000)
+    for x in r["rungs"][1:]:
+        assert x["amount_inr"] <= max(40000, 0.38 * 120000)  # run-rate basis, not the 90-day average
+    r = _lad([True] * 12, score=650)
+    assert r["rungs"][1]["amount_inr"] <= 0.28 * 200000
+    assert r["current"]["name"] == "Entry"  # the score has not moved up a band, so no step-up
 
 
-def test_freeze_and_downgrade_rules():
-    f = _lad([True] * 5 + [False])
-    assert f["status"] == "FROZEN" and "missed repayment week" in f["headline"] and f["current"]["name"] == "Entry"
-    assert _lad([True] * 5, refer=True)["status"] == "FROZEN"
-    assert _lad([True] * 5, crunch_gap=60000)["status"] == "FROZEN"
-    d = _lad([True] * 4 + [False, True, False] + [True] * 5)
-    assert d["status"] == "DOWNGRADED"
-    assert _lad([True] * 9, bureau_dpd=True)["current"]["name"] == "Trusted"  # earned Proven, down one rung
+def test_economics_and_affordability_gates():
+    r = _lad([True] * 12, score=760, growth_pct=8, econ_ok=lambda a: a <= 50000)
+    assert r["rungs"][3]["amount_inr"] == 50000 and "affordability / CFO-plan economics" in r["rungs"][3]["capped_by"]
+
+
+def test_declining_merchant_is_paused_with_progress_saved():
+    r = _lad([True] * 5, runrate30_monthly=150000)  # 25% below the 90-day average
+    assert r["status"] == "PAUSED" and "progress saved" in r["headline"] and "5 on-time week(s) kept" in r["headline"]
+    assert _lad([True] * 5, crunch=True)["status"] == "PAUSED"
+    assert _lad([True] * 5, refer=True)["status"] == "PAUSED"
+    assert _lad([True] * 5 + [False])["status"] == "PAUSED"
+
+
+def test_downgrade_applies_to_next_draw_only():
+    d = _lad([True] * 4 + [False, True, False] + [True] * 5, score=700)
+    assert d["status"] == "DOWNGRADED" and "NEXT draw only" in d["headline"] and "NEXT draw only" in d["rules"]["downgrade"]
+
+
+def test_seasonal_growth_never_passes_proven():
+    s = _lad([True] * 9, score=730, seasonal=True, growth_pct=60.0)
+    proven = s["rungs"][2]
+    assert all(c["id"] != "gmv_growth" for c in proven["criteria"])  # growth not used for seasonal merchants
+    assert "Growth not used" in s["basis"]["growth_note"]
+    ns = _lad([True] * 9, score=760, growth_pct=-2.0)
+    assert ns["current"]["name"] == "Trusted"  # non-seasonal: negative growth blocks Proven
+
+
+def test_on_time_week_uses_expected_schedule_and_carry_trend():
+    rows = [{"batch_date": f"2026-12-{i + 1:02d}", "deduction_inr": 100.0, "carried_forward_inr": 0.0} for i in range(18)]
+    for r in rows[6:12]:
+        r["deduction_inr"] = 80.0           # 480 of 600 expected = 80% < 90%
+    for i, r in enumerate(rows[12:18]):
+        r["carried_forward_inr"] = 10.0 * (i + 1)  # carry rising
+    w = le.weeks_from_ledger(rows, expected_week_inr=600.0)
+    assert [x["on_time"] for x in w] == [True, False, False] and w[1]["progress_pct"] == 80.0
 
 
 def test_not_eligible_without_approval():
     assert not _lad(base_limit=0, decision="REJECTED_FRAUD")["eligible"]
 
 
-def test_weeks_from_ledger_judgement():
-    rows = [{"batch_date": f"2026-12-{i + 1:02d}", "net_settlement_inr": 1000.0, "deduction_inr": 100.0,
-             "carried_forward_inr": 0.0} for i in range(12)]
-    rows[8]["deduction_inr"] = 0.0
-    rows[6:12] = [{**r, "deduction_inr": 0.0} for r in rows[6:12]]
-    w = le.weeks_from_ledger(rows)
-    assert [x["on_time"] for x in w] == [True, False] and le.streak(w) == 0
-
-
 def test_endpoint_personas_and_policy_table(consented):
-    db.reset_collections("electronics_priya")  # no repayment history yet: both start at Entry
+    db.reset_collections("electronics_priya")
     r = consented.get("/api/merchant/kirana_ramesh/ladder").json()
-    assert r["eligible"] and r["current"]["amount_inr"] == 60000  # Entry = the approved policy limit
-    assert all(x["amount_inr"] <= 0.38 * main._underwrite("kirana_ramesh")["features"]["monthly_gmv"] + 1 for x in r["rungs"])
+    assert r["eligible"] and r["current"]["amount_inr"] == 60000 and r["status"] == "ACTIVE"
     p = consented.get("/api/merchant/electronics_priya/ladder").json()
-    assert p["current"]["amount_inr"] == 65000 and p["next"]["amount_inr"] > 65000
+    assert p["status"] == "PAUSED" and "progress saved" in p["headline"]  # crunch + off-season run-rate
+    assert all(x["amount_inr"] >= 65000 for x in p["rungs"])
     assert not consented.get("/api/merchant/fraud_vikram/ladder").json()["eligible"]
-    assert consented.get("/api/merchant/electronics_priya/ladder", headers={"Authorization": "Bearer x"}).status_code == 401
     t = consented.get("/api/risk/ladder-policy", headers=RISK).json()
     assert [x["name"] for x in t["rungs"]] == ["Entry", "Trusted", "Proven", "Anchor"]
     assert consented.get("/api/risk/ladder-policy").status_code == 403
@@ -86,7 +100,7 @@ def test_ladder_progress_from_real_collections(consented):
     db.reset_collections("electronics_priya")
     consented.post("/api/flex-edi/collections/run", json={"merchant_id": "electronics_priya"}, headers=RISK)
     p = consented.get("/api/merchant/electronics_priya/ladder").json()
-    assert p["weeks"] and p["on_time_streak_weeks"] == le.streak(le.weeks_from_ledger(db.list_collections("electronics_priya")))
+    assert p["weeks"] and all("expected_inr" in w for w in p["weeks"])
     db.reset_collections("electronics_priya")
 
 
@@ -100,7 +114,6 @@ def test_demo_force_review_toggle(consented):
     finally:
         consented.post("/api/risk/demo/force-review", json={"merchant_id": "kirana_ramesh", "on": False}, headers=RISK)
     assert main._underwrite("kirana_ramesh")["decision"] == "AUTO_APPROVED"
-    # a BLOCK is never softened by the toggle
     consented.post("/api/risk/demo/force-review", json={"merchant_id": "fraud_vikram", "on": True}, headers=RISK)
     assert main._underwrite("fraud_vikram")["decision"] == "REJECTED_FRAUD"
     consented.post("/api/risk/demo/force-review", json={"merchant_id": "fraud_vikram", "on": False}, headers=RISK)

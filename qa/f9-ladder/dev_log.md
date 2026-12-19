@@ -34,3 +34,14 @@
 **Tests.** `backend/tests/test_ladder.py` has 12 tests: rung amounts and headline, caps (GMV share, ₹5 lakh, affordability/economics), freeze/downgrade, not-eligible, the ledger week judgement, endpoints and the policy table with RBAC, ladder progress from real collections, the F4 toggle and the F6 standby wording. test_unit_economics now covers the single net definition and DLG cash.
 
 **Gates.** pytest 242 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Headless check: ladder for 3 personas, policy table, demo review toggle → under-review card → clear, Profit DLG cash KPI; 0 console errors.
+
+## Round 2 fixes (score_round1.md, 78/100: items 1–7)
+1. **Pause.** Any forecast crunch, a 30-day run-rate more than 20% below the 90-day average, a fraud review, or a missed week in the last 2 → status PAUSED: "Paused while sales recover; progress saved (N on-time week(s) kept). Why: …". Priya is PAUSED (crunch, and 59% below average).
+2. **Cap basis.** A rung's amount = the score band it requires (Trusted: one band up, Proven: two, Anchor: 750+) × its share (≤ 38%) × min(90-day average, 30-day run-rate) monthly sales, ≤ ₹5 lakh. A rung never exceeds the band the merchant's score qualifies for, and never shows less than the approved limit. The binding cap is listed.
+3. **Behaviour signal.** An on-time week means ≥ 90% of the expected weekly repayment from the F3 plan (avg flex deduction × 7) AND the carry-forward balance did not rise during the week. Each week reports its progress % and carry start/end.
+4. **Growth.** Seasonal merchants (volatility > 0.6) do not use growth at all, because 90 days cannot separate season from trend; the score band decides instead. Non-seasonal merchants use last-30 vs prior-30 days.
+5. **Economics gate** is the F8 CFO plan (PD ×3, LGD 70%, no Flex credit): annual net ≥ 0 at the rung's ticket.
+6. **Downgrade** applies to the NEXT draw only, never to a drawn balance. This is stated in the headline, the rules, the card and the Risk policy note.
+7. **Tests** (`tests/test_ladder.py`, 12): band × conservative basis amounts and headline; rungs within the band and run-rate cap; the CFO/affordability gate; a declining merchant is paused with progress saved (plus crunch, review, missed week); downgrade = next draw; seasonal growth never passes Proven while non-seasonal negative growth blocks it; the on-time week vs the expected schedule and carry trend; endpoints (Ramesh ACTIVE ₹60k, Priya PAUSED); progress from real collections; the F4 toggle; the F6 standby wording.
+- **UI fix.** LadderCard renders only when the analysis belongs to the selected merchant. This removed two stray 403s on a fresh DB during persona switches.
+- **Gates:** pytest 245 passed. `npm run build` OK. smoke on :8100 FAILURES: 0. checkout e2e FAILURES: 0. Fresh-DB headless check of the 3 personas plus the Risk policy table and the demo-review toggle: 0 console errors.
