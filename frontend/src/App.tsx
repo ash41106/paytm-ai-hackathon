@@ -138,10 +138,11 @@ export default function App() {
           </button>
           )}
 
+          {tab !== 'checkout' && (
           <div className="flex items-center rounded-lg bg-white/10 p-0.5 text-xs ring-1 ring-white/20"
             title="Demo login: a signed, 30-minute token is issued for the selected person; the server ignores role headers">
             <UserCog className="mx-1.5 h-4 w-4 text-white/60" />
-            <span data-testid="signed-in-as" className="mr-1 text-[10px] text-white/60">Signed in: {role === 'RISK_OFFICER' ? STAFF : tab === 'checkout' ? 'consumer_arjun' : merchant}</span>
+            <span data-testid="signed-in-as" className="mr-1 text-[10px] text-white/60">Signed in: {role === 'RISK_OFFICER' ? STAFF : merchant}</span>
             {(['MERCHANT', 'RISK_OFFICER'] as Role[]).map((r) => (
               <button key={r} onClick={() => changeRole(r)}
                 className={`rounded-md px-2.5 py-1 font-semibold ${role === r ? 'bg-cyan text-navy' : 'text-white/70 hover:text-white'}`}>
@@ -149,6 +150,7 @@ export default function App() {
               </button>
             ))}
           </div>
+          )}
         </div>
         <nav className="mx-auto flex max-w-[1400px] gap-1 px-6">
           <button data-testid="start-tour" onClick={() => setTour(true)}

@@ -704,49 +704,59 @@ def verify_against_checkpoint() -> dict[str, Any]:
             "storage": CHECKPOINT_STORAGE}
 
 
-# ---------------- login lockout ----------------
-LOCKOUT_FAILURES, LOCKOUT_MINUTES, FAILED_AUDIT_EVERY_S = 5, 15, 60
+# ---------------- login throttling (per username + IP, progressive delay) ----------------
+# An attacker can no longer lock a risk officer out: the throttle is keyed on username AND client IP, and it is a
+# growing delay (2, 4, 8 … s, max 15 min) instead of a hard account lock.
+THROTTLE_FREE_FAILURES, THROTTLE_MAX_S, FAILED_AUDIT_EVERY_S = 2, 900, 60
+LOCKOUT_FAILURES, LOCKOUT_MINUTES = 5, 15  # kept for messages: 5+ failures already mean a ≥ 8 s delay, rising to 15 min
 
 
-def login_locked_until(username: str) -> str | None:
+def _key(username: str, ip: str) -> str:
+    return f"{username}|{ip}"
+
+
+def login_locked_until(username: str, ip: str = "unknown") -> str | None:
     with _lock, _conn() as c:
-        r = c.execute("SELECT locked_until FROM login_attempts WHERE username = ?", (username,)).fetchone()
+        r = c.execute("SELECT locked_until FROM login_attempts WHERE username = ?", (_key(username, ip),)).fetchone()
     if r and r["locked_until"] and datetime.fromisoformat(r["locked_until"]) > _now():
         return r["locked_until"]
     return None
 
 
-def login_failed(username: str) -> dict[str, Any]:
-    """Count a failure; lock after 5 for 15 minutes. LOGIN_FAILED audit rows are coalesced (<= 1 per user per minute,
-    carrying the count), so a brute-force run cannot flood the audit log."""
+def throttle_delay_s(failures: int) -> int:
+    return 0 if failures <= THROTTLE_FREE_FAILURES else min(THROTTLE_MAX_S, 2 ** (failures - THROTTLE_FREE_FAILURES))
+
+
+def login_failed(username: str, ip: str = "unknown") -> dict[str, Any]:
+    """Count a failure for this username+IP and set the next allowed time (progressive delay). LOGIN_FAILED audit rows
+    are coalesced (<= 1 per key per minute, carrying the count) so a brute-force run cannot flood the audit log."""
     now = _now()
+    key = _key(username, ip)
     audit = None
     with _lock, _conn() as c:
-        r = c.execute("SELECT * FROM login_attempts WHERE username = ?", (username,)).fetchone()
+        r = c.execute("SELECT * FROM login_attempts WHERE username = ?", (key,)).fetchone()
         fails = (r["failures"] if r else 0) + 1
         unaud = (r["unaudited"] if r else 0) + 1
         last = datetime.fromisoformat(r["last_audit_at"]) if r and r["last_audit_at"] else None
-        locked = None
-        if fails >= LOCKOUT_FAILURES:
-            locked = (now + timedelta(minutes=LOCKOUT_MINUTES)).isoformat()
-            fails = 0
-            audit = ("LOGIN_LOCKED", {"failures": LOCKOUT_FAILURES, "locked_until": locked, "coalesced_failures": unaud})
-        elif last is None or (now - last).total_seconds() >= FAILED_AUDIT_EVERY_S:
-            audit = ("LOGIN_FAILED", {"coalesced_failures": unaud})
+        delay = throttle_delay_s(fails)
+        until = (now + timedelta(seconds=delay)).isoformat() if delay else None
+        if last is None or (now - last).total_seconds() >= FAILED_AUDIT_EVERY_S or fails == LOCKOUT_FAILURES:
+            audit = ("LOGIN_THROTTLED" if fails >= LOCKOUT_FAILURES else "LOGIN_FAILED",
+                     {"coalesced_failures": unaud, "failures": fails, "delay_s": delay, "ip": ip})
         if audit:
             last_s, unaud = now.isoformat(), 0
         else:
             last_s = r["last_audit_at"] if r else None
         c.execute("INSERT OR REPLACE INTO login_attempts (username, failures, locked_until, last_audit_at, unaudited) "
-                  "VALUES (?,?,?,?,?)", (username, fails, locked or (r["locked_until"] if r else None), last_s, unaud))
+                  "VALUES (?,?,?,?,?)", (key, fails, until, last_s, unaud))
     if audit:
         append_audit(audit[0], username, decision="DENY", details=audit[1])
-    return {"locked_until": locked}
+    return {"locked_until": until, "delay_s": delay, "failures": fails}
 
 
-def login_succeeded(username: str) -> None:
+def login_succeeded(username: str, ip: str = "unknown") -> None:
     with _lock, _conn() as c:
-        c.execute("UPDATE login_attempts SET failures = 0, locked_until = NULL WHERE username = ?", (username,))
+        c.execute("UPDATE login_attempts SET failures = 0, locked_until = NULL WHERE username = ?", (_key(username, ip),))
 
 
 def list_collections(merchant_id: str) -> list[dict[str, Any]]:
@@ -766,3 +776,23 @@ def set_demo_flag(merchant_id: str, flag: str, on: bool) -> None:
             c.execute("INSERT OR IGNORE INTO demo_flags (merchant_id, flag) VALUES (?, ?)", (merchant_id, flag))
         else:
             c.execute("DELETE FROM demo_flags WHERE merchant_id = ? AND flag = ?", (merchant_id, flag))
+
+
+def review_stats() -> dict[str, Any]:
+    """Outcome stats for the fraud review queue: referral rate, % cleared, median time to resolve."""
+    with _lock, _conn() as c:
+        cases = [dict(r) for r in c.execute(
+            "SELECT q.id, q.status, q.created_at, o.outcome, o.resolved_at FROM review_queue q "
+            "LEFT JOIN review_outcomes o ON o.case_id = q.id").fetchall()]
+        decided = c.execute("SELECT COUNT(DISTINCT subject) FROM audit_logs WHERE event_type = 'UNDERWRITING_DECISION'").fetchone()[0]
+    resolved = [x for x in cases if x["outcome"]]
+    hours = sorted((datetime.fromisoformat(x["resolved_at"]) - datetime.fromisoformat(x["created_at"])).total_seconds() / 3600
+                   for x in resolved)
+    med = (hours[len(hours) // 2] if len(hours) % 2 else (hours[len(hours) // 2 - 1] + hours[len(hours) // 2]) / 2) if hours else None
+    return {"referrals": len(cases), "merchants_decided": int(decided),
+            "referral_rate_pct": round(len(cases) / decided * 100, 1) if decided else None,
+            "resolved": len(resolved), "open": sum(1 for x in cases if x["status"] == "OPEN"),
+            "cleared_pct": round(sum(1 for x in resolved if x["outcome"] == "CLEAR") / len(resolved) * 100, 1) if resolved else None,
+            "median_hours_to_resolve": round(med, 2) if med is not None else None,
+            "definition": "referral rate = review cases / distinct merchants with an underwriting decision; "
+                          "% cleared = CLEAR outcomes / resolved cases"}

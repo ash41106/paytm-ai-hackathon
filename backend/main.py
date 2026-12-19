@@ -5,7 +5,7 @@ import os
 import sqlite3
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Literal, Optional
@@ -218,19 +218,21 @@ def health():
 
 
 @app.post("/api/auth/login")
-def login(body: Login):
-    """DEMO login (persona picker). Disabled in production, where the Paytm app session / OIDC issues the token."""
+def login(body: Login, request: Request):
+    """DEMO login (persona picker). Disabled in production, where the Paytm app session / OIDC issues the token.
+    Failed PINs are throttled per username + client IP with a progressive delay (never a global account lock)."""
     if os.environ.get("PULSE_ENV", "demo").lower() == "production":
         raise HTTPException(status_code=404, detail="Demo login is disabled in production")
-    locked = db.login_locked_until(body.username)
-    if locked:  # checked BEFORE the PIN, so a locked account cannot be probed
-        raise HTTPException(status_code=423, detail=f"Account locked after {db.LOCKOUT_FAILURES} failed attempts until {locked}")
+    ip = request.client.host if request.client else "unknown"
+    wait_until = db.login_locked_until(body.username, ip)
+    if wait_until:  # checked BEFORE the PIN, so the throttle cannot be probed
+        secs = max(1, int((datetime.fromisoformat(wait_until) - db._now()).total_seconds()) + 1)
+        raise HTTPException(status_code=429, detail=f"Too many failed attempts from this device: try again in {secs} s",
+                            headers={"Retry-After": str(secs)})
     if body.pin != DEMO_PIN:
-        r = db.login_failed(body.username)
-        if r["locked_until"]:
-            raise HTTPException(status_code=423, detail=f"Account locked for {db.LOCKOUT_MINUTES} minutes after {db.LOCKOUT_FAILURES} failed attempts")
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    db.login_succeeded(body.username)
+        r = db.login_failed(body.username, ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials" + (f"; next attempt allowed in {r['delay_s']} s" if r["delay_s"] else ""))
+    db.login_succeeded(body.username, ip)
     u = DEMO_USERS[body.username]
     token = issue_token(body.username, u["role"], u["merchant_id"])
     return {"access_token": token, "token_type": "bearer", "expires_in": 1800, "sub": body.username, **u}
@@ -824,7 +826,7 @@ def nudge_schedule(merchant_id: MerchantId, role: str = Depends(require_role("RI
 @app.get("/api/risk/review-queue")
 def risk_review_queue(limit: int = 50, role: str = Depends(require_role("RISK_OFFICER"))):
     cases = db.list_reviews(max(1, min(limit, 200)))
-    return {"sla_working_days": db.REVIEW_SLA_WORKING_DAYS, "open": sum(c["status"] == "OPEN" for c in cases),
+    return {"sla_working_days": db.REVIEW_SLA_WORKING_DAYS, "stats": db.review_stats(), "open": sum(c["status"] == "OPEN" for c in cases),
             "sla_breached_open": sum(c["status"] == "OPEN" and c["sla_breached"] for c in cases), "cases": cases}
 
 

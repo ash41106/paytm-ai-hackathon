@@ -360,6 +360,14 @@ function ReviewQueuePanel({ tick, onResolved }: { tick: number; onResolved: () =
     <Card title="Fraud review queue (REFER cases)" icon={<ShieldAlert className="h-4 w-4 text-warn" />}
       right={q && <Badge tone={q.sla_breached_open ? 'bad' : 'slate'}>{q.open} open · SLA {q.sla_working_days} working days · {q.sla_breached_open} overdue</Badge>}>
       {err && <ErrorBox error={err} />}
+      {q && (
+        <div data-testid="review-stats" className="mb-2 grid grid-cols-2 gap-2 md:grid-cols-4" title={q.stats.definition}>
+          <Metric k="Referral rate" v={q.stats.referral_rate_pct === null ? 'n/a' : `${q.stats.referral_rate_pct}% (${q.stats.referrals}/${q.stats.merchants_decided})`} />
+          <Metric k="Resolved / open" v={`${q.stats.resolved} / ${q.stats.open}`} />
+          <Metric k="% cleared" v={q.stats.cleared_pct === null ? 'n/a' : `${q.stats.cleared_pct}%`} />
+          <Metric k="Median time to resolve" v={q.stats.median_hours_to_resolve === null ? 'n/a' : `${q.stats.median_hours_to_resolve} h`} />
+        </div>
+      )}
       {q && q.cases.length === 0 && <div className="text-sm text-slate-500">No cases. REFER decisions from the fraud graph land here for a human decision.</div>}
       {q && q.cases.length > 0 && (
         <table data-testid="review-queue" className="w-full text-left text-xs">

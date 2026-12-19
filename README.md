@@ -7,7 +7,7 @@
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.110%2B-009688?logo=fastapi&logoColor=white">
   <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black">
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-247%20passing-2EA44F">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-248%20passing-2EA44F">
   <img alt="Smoke + e2e" src="https://img.shields.io/badge/smoke%20%2B%20e2e-0%20failures-2EA44F">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
@@ -105,7 +105,7 @@ start.bat          :: Windows: creates the venv, installs dependencies, starts A
 ```
 - UI: http://localhost:5173 · API docs: http://localhost:8000/docs
 - Optional: set `PULSE_DEMO_DATE=2026-12-19` before starting to reproduce the numbers in `docs/demo_numbers.md` exactly.
-- Checks: `backend/.venv/Scripts/python -m pytest backend/tests -q` (247 tests) · `python smoke_test.py` · `node frontend/e2e/checkout.e2e.mjs`
+- Checks: `backend/.venv/Scripts/python -m pytest backend/tests -q` (248 tests) · `python smoke_test.py` · `node frontend/e2e/checkout.e2e.mjs`
 
 ## Numbers you can trust
 Every figure in this README, the pitch and the handover comes from **[`docs/demo_numbers.md`](docs/demo_numbers.md)**, which

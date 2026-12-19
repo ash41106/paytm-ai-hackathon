@@ -314,3 +314,15 @@ def test_second_qr_loop_merged_via_persona_handles(monkeypatch):
     assert r["cycle_count"] >= 1
     monkeypatch.setitem(PERSONAS["kirana_ramesh"], "handles", [])
     assert fg._cached.__wrapped__("kirana_ramesh", len(df2), "unmerged")["cycle_count"] == 0
+
+
+def test_review_queue_outcome_stats(consented):
+    q = consented.get("/api/risk/review-queue", headers=RISK).json()
+    st = q["stats"]
+    assert {"referral_rate_pct", "cleared_pct", "median_hours_to_resolve", "referrals", "resolved"} <= set(st)
+    import database
+    cases = database.list_reviews(500)
+    assert st["referrals"] == len(cases) and st["resolved"] == sum(1 for c in cases if c["outcome"])
+    if st["resolved"]:
+        cleared = sum(1 for c in cases if c["outcome"] == "CLEAR")
+        assert st["cleared_pct"] == round(cleared / st["resolved"] * 100, 1) and st["median_hours_to_resolve"] >= 0

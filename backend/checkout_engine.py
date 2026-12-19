@@ -145,7 +145,8 @@ def credit_line(p: dict[str, Any]) -> float:
 
 def outstanding_principal(loan: dict[str, Any], today: date) -> tuple[float, float]:
     """(principal still outstanding, monthly EMI still running) as of `today`, amortising by the dated schedule.
-    Each instalment after day 0 repays principal and fee pro rata."""
+    Each instalment after day 0 repays principal and fee pro rata. Assumption: past-due instalments are treated as paid
+    (no lender repayment feed in the demo), so a missed EMI would free line it should not; roadmap: the lender feed."""
     later = loan["schedule"][1:]
     total = sum(i["amount"] for i in later) or 1.0
     share = loan["principal_inr"] / total

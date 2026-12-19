@@ -44,6 +44,7 @@ async function tokenFor(user: string): Promise<string> {
 /** Who acts: staff when the Risk Officer view is on; otherwise the data principal named in the call (own data). */
 function actor(path: string, body: unknown, as?: string): string {
   if (as) return as
+  if (path.startsWith('/api/checkout/')) return 'consumer_arjun'  // the Checkout tab always acts as the consumer
   if (currentRole === 'RISK_OFFICER') return STAFF
   const b = (body ?? {}) as Record<string, unknown>
   const inBody = ['merchant_id', 'user_id', 'subject_id'].map((k) => b[k]).find((v) => SUBJECTS.includes(v as never))

@@ -189,20 +189,28 @@ def test_demo_secrets_are_random_per_process(monkeypatch):
     assert security.decode_token(forged + ".e30." + security._b64(b"x" * 32)) is None
 
 
-def test_login_lockout_and_coalesced_audit(client):
+def test_login_throttle_per_username_and_ip_progressive(client):
     user = "risk.officer.2"
     with db._conn() as c:
-        c.execute("DELETE FROM login_attempts WHERE username = ?", (user,))
+        c.execute("DELETE FROM login_attempts WHERE username LIKE ?", (user + "|%",))
     before = sum(1 for r in db.list_audit(500) if r["subject"] == user and r["event_type"] == "LOGIN_FAILED")
-    codes = [client.post("/api/auth/login", json={"username": user, "pin": "9999"}, raw=True).status_code for _ in range(5)]
-    assert codes == [401, 401, 401, 401, 423]
-    assert client.post("/api/auth/login", json={"username": user, "pin": "1234"}, raw=True).status_code == 423  # even the right PIN
-    rows = [r for r in db.list_audit(500) if r["subject"] == user]
-    failed = sum(1 for r in rows if r["event_type"] == "LOGIN_FAILED") - before
-    assert failed <= 1 and any(r["event_type"] == "LOGIN_LOCKED" for r in rows)   # coalesced, not 5 rows
+    codes = [client.post("/api/auth/login", json={"username": user, "pin": "9999"}, raw=True).status_code for _ in range(2)]
+    assert codes == [401, 401]                                  # first failures: no delay
+    third = client.post("/api/auth/login", json={"username": user, "pin": "9999"}, raw=True)
+    assert third.status_code == 401 and "next attempt allowed in 2 s" in third.json()["detail"]
+    blocked = client.post("/api/auth/login", json={"username": user, "pin": "1234"}, raw=True)  # even the right PIN waits
+    assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) >= 1
+    # an attacker on ANOTHER IP cannot lock the officer out: the throttle is per username + IP
+    for _ in range(10):
+        db.login_failed(user, "203.0.113.9")
+    assert db.login_locked_until(user, "203.0.113.9") is not None and db.login_locked_until(user, "testclient") is not None
+    assert db.login_locked_until(user, "198.51.100.7") is None   # the officer's own device is unaffected
+    assert [db.throttle_delay_s(n) for n in (1, 2, 3, 4, 5, 20)] == [0, 0, 2, 4, 8, 900]
+    failed = sum(1 for r in db.list_audit(500) if r["subject"] == user and r["event_type"] == "LOGIN_FAILED") - before
+    assert failed <= 2  # coalesced (one per key per minute)
     assert client.post("/api/auth/login", json={"username": "risk.officer.1", "pin": "1234"}, raw=True).status_code == 200
     with db._conn() as c:
-        c.execute("DELETE FROM login_attempts WHERE username = ?", (user,))
+        c.execute("DELETE FROM login_attempts WHERE username LIKE ?", (user + "|%",))
     assert client.post("/api/auth/login", json={"username": user, "pin": "1234"}, raw=True).status_code == 200
 
 

@@ -573,7 +573,8 @@ export interface ReviewCase {
   status: 'OPEN' | 'CLEARED' | 'BLOCKED'; created_at: string; due_at: string; age_hours: number; sla_breached: boolean
   outcome: 'CLEAR' | 'DECLINE' | null; note: string | null; reviewer: string | null; resolved_at: string | null
 }
-export interface ReviewQueue { sla_working_days: number; open: number; sla_breached_open: number; cases: ReviewCase[] }
+export interface ReviewStats { referrals: number; merchants_decided: number; referral_rate_pct: number | null; resolved: number; open: number; cleared_pct: number | null; median_hours_to_resolve: number | null; definition: string }
+export interface ReviewQueue { sla_working_days: number; stats: ReviewStats; open: number; sla_breached_open: number; cases: ReviewCase[] }
 
 export interface NudgeReport {
   nudges: { id: number; merchant_id: string; crunch_start: string; send_on: string; channels: string; amount_inr: number; taken_up: number | null; crunch_happened: number | null }[]

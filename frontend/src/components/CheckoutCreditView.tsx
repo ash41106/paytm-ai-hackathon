@@ -8,7 +8,7 @@ import { Badge, Card, ErrorBox } from './ui'
 const BILLS: { cat: CheckoutCategory; amount: number; title: string; tile: string; hint: string; sub: string; icon: typeof Zap }[] = [
   { cat: 'Electricity Bill', amount: 12000, title: 'BESCOM Electricity', tile: 'BESCOM disconnection notice', hint: 'shortfall → credit', sub: 'Urgent: disconnection notice, due today', icon: Zap },
   { cat: 'Flight Booking', amount: 15500, title: 'BLR → DEL · IndiGo 6E-2134', tile: 'Emergency flight BLR → DEL', hint: 'tests exposure after step 1', sub: 'Family emergency travel, departs tonight', icon: Plane },
-  { cat: 'Hospital', amount: 20000, title: 'Manipal Hospital Deposit', tile: 'Hospital admission deposit', hint: 'tests the line cap', sub: 'Emergency admission advance', icon: Hospital },
+  { cat: 'Hospital', amount: 20000, title: 'Manipal Hospital Deposit', tile: 'Hospital admission deposit', hint: 'tests affordability (FOIR) and the line cap after earlier loans', sub: 'Emergency admission advance', icon: Hospital },
   { cat: 'Electricity Bill', amount: 1850, title: 'BESCOM · routine monthly bill', tile: 'Routine BESCOM bill', hint: 'covered by balance · no credit', sub: 'Routine bill, balance is enough', icon: Zap },
 ]
 
@@ -210,7 +210,7 @@ export default function CheckoutCreditView({ consent, onConsent }: { consent: Co
           </p>
           <p className="text-xs text-slate-500">Underwritten in real time from 90 days of UPI salary credits and bill payments (due date vs paid date). No bureau pull, no forms; credit only covers the shortfall.</p>
         </div>
-        <div className="text-xs text-slate-500">Demo order: <b>1</b> pay with credit → <b>2</b> the next bill is judged against that open loan → <b>3</b> the line cap → <b>4</b> no shortfall, no credit.</div>
+        <div className="text-xs text-slate-500">Demo order: <b>1</b> pay with credit → <b>2</b> the next bill is judged against that open loan → <b>3</b> affordability (FOIR) and the line cap → <b>4</b> no shortfall, no credit.</div>
         <div className="grid gap-3 md:grid-cols-4">
           {BILLS.map((b, i) => (
             <button key={b.title} onClick={() => pick(i)} data-testid={`bill-${i}`}
