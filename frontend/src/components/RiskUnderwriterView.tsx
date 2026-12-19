@@ -457,7 +457,7 @@ function LadderPolicyAndDemo({ merchantId, onChanged }: { merchantId: MerchantId
           </tbody>
         </table>
       )}
-      <div className="mt-2 text-[11px] text-slate-500">On-time week = ≥ 90% of the F3 plan's expected weekly repayment and carry-forward not rising. Caps: band share ≤ 38% × min(90-day average, 30-day run-rate); ₹5 lakh; Flex affordability on 20%-lower sales; Paytm net ≥ 0 under the F8 CFO plan. Pause (progress saved) on any forecast crunch, run-rate more than 20% below the 90-day average, fraud review, or a missed week in the last 2. Downgrade one rung on 2+ missed weeks in 8 or bureau 90+ DPD; it applies to the next draw only, never to a drawn balance. Growth is not used for seasonal merchants.</div>
+      <div className="mt-2 text-[11px] text-slate-500">On-time week = Flex collected ≥ 95% of what was due on that week's actual sales (Trust Charter: a slow week is never missed). Caps: band share ≤ 38% × min(90-day average, 30-day run-rate); ₹5 lakh; Flex affordability on 20%-lower sales; Paytm net ≥ 0 under the F8 CFO plan. Pause (progress saved) on any forecast crunch, run-rate more than 20% below the 90-day average, fraud review, or a recent deduction failure. Downgrade one rung only on real failures (2+ deduction failures in 8 weeks, bureau 90+ DPD, confirmed diversion); it applies to the next draw only. Growth is not used for seasonal merchants.</div>
     </Card>
   )
 }

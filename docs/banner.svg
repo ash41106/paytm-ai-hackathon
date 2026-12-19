@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="PulseCredit: credit that moves with your cash flow">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#001B4D"/>
+      <stop offset="0.6" stop-color="#002970"/>
+      <stop offset="1" stop-color="#0B4BB3"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#00BAF2" stop-opacity="0"/>
+      <stop offset="0.25" stop-color="#00BAF2"/>
+      <stop offset="1" stop-color="#7FE3FF"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.85" cy="0.2" r="0.6">
+      <stop offset="0" stop-color="#00BAF2" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#00BAF2" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#FFFFFF" stroke-opacity="0.05"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="320" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="320" rx="24" fill="url(#grid)"/>
+  <rect width="1280" height="320" rx="24" fill="url(#glow)"/>
+  <!-- cash-flow pulse line -->
+  <path d="M40 236 H300 L330 196 L362 270 L398 150 L432 236 H560 L586 214 L612 250 L640 236 H1240"
+        fill="none" stroke="url(#pulse)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="398" cy="150" r="7" fill="#7FE3FF"/>
+  <!-- ladder rungs -->
+  <g transform="translate(1010 70)" fill="none" stroke="#00BAF2" stroke-width="3" stroke-linecap="round">
+    <path d="M0 150 V0 M90 150 V0" stroke-opacity="0.8"/>
+    <path d="M0 125 H90 M0 90 H90 M0 55 H90 M0 20 H90" stroke-opacity="0.9"/>
+  </g>
+  <text x="64" y="104" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="64" font-weight="800" fill="#FFFFFF">Pulse<tspan fill="#00BAF2">Credit</tspan></text>
+  <text x="66" y="150" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="26" font-weight="600" fill="#CFE9FF">Credit that moves with a merchant's cash flow</text>
+  <text x="66" y="186" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="17" fill="#8FB6E8">Pay-as-you-earn Flex-EDI · no-fee crunch Bridge · visible credit ladder · fraud-graph review · hash-bound KFS</text>
+  <text x="66" y="292" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="14" letter-spacing="2" fill="#6F93C8">BUILD FOR INDIA · PS3 CREDIT · LSP ENGINE · RBI DLD 2025 · DPDP 2023</text>
+</svg>
