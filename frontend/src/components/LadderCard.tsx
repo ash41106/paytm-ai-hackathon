@@ -5,9 +5,9 @@ import type { Ladder, MerchantId } from '../api/types'
 import { Badge, Card } from './ui'
 
 /** Credit Limit Ladder: current rung, the exact criteria for the next one with progress, and the freeze/downgrade rules. */
-function WhatIf({ merchantId, base }: { merchantId: MerchantId; base: Ladder }) {
+function WhatIf({ merchantId, base, score0 }: { merchantId: MerchantId; base: Ladder; score0: number }) {
   const [sales, setSales] = useState(Math.round((base.basis?.conservative_basis_inr ?? 100000) * 1.5 / 10000) * 10000)  // start at +50% sales to show unlocking
-  const [score, setScore] = useState(720)
+  const [score, setScore] = useState(score0)  // starts at the merchant's CURRENT score
   const [w, setW] = useState<(Ladder & { label: string }) | null>(null)
   useEffect(() => {
     const t = window.setTimeout(() => { api.ladderWhatIf(merchantId, sales, score).then(setW).catch(() => setW(null)) }, 200)
@@ -36,7 +36,7 @@ function WhatIf({ merchantId, base }: { merchantId: MerchantId; base: Ladder }) 
   )
 }
 
-export default function LadderCard({ merchantId, tick }: { merchantId: MerchantId; tick: number }) {
+export default function LadderCard({ merchantId, tick, score }: { merchantId: MerchantId; tick: number; score: number }) {
   const [l, setL] = useState<Ladder | null>(null)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => {
@@ -56,6 +56,7 @@ export default function LadderCard({ merchantId, tick }: { merchantId: MerchantI
         ))}
       </ol>
       {l.headline && <div data-testid="ladder-headline" className="mt-2 text-sm font-semibold text-navy">{l.headline}</div>}
+      <div className="text-[11px] text-slate-500">On-time streak: {l.on_time_streak_weeks ?? 0} week(s) (modelled collections)</div>
       {l.next && (
         <ul className="mt-2 space-y-1.5">
           {l.next.criteria.map((c) => (
@@ -69,9 +70,9 @@ export default function LadderCard({ merchantId, tick }: { merchantId: MerchantI
       {l.basis && <div className="mt-2 text-[11px] text-slate-600">Sales basis: min(90-day avg ₹{Math.round(l.basis.avg90_monthly_inr).toLocaleString('en-IN')}, 30-day run-rate ₹{Math.round(l.basis.runrate30_monthly_inr).toLocaleString('en-IN')}) per month. {l.basis.growth_note}</div>}
       {l.rules && <div className="mt-1 text-[11px] text-slate-500">Pause: {l.rules.pause} Downgrade: {l.rules.downgrade} Caps: {l.rules.caps}</div>}
       {l.weeks && l.weeks.length > 0 && (
-        <div className="mt-1 text-[11px] text-slate-500">Weeks: {l.weeks.map((w) => `${w.on_time ? '✔' : '✖'} ${Math.round(w.progress_pct)}% of ₹${Math.round(w.due_inr)} due`).join(' · ')}</div>
+        <div className="mt-1 text-[11px] text-slate-500">On-time weeks (modelled collections, F3 ledger): {l.weeks.map((w) => `${w.on_time ? '✔' : '✖'} ${Math.round(w.progress_pct)}% of ₹${Math.round(w.due_inr)} due`).join(' · ')}</div>
       )}
-      <WhatIf merchantId={merchantId} base={l} />
+      <WhatIf merchantId={merchantId} base={l} score0={score} />
       {l.signals && <div className="text-[11px] text-slate-400">Sales growth {l.signals.gmv_growth_pct}% · Soundbox active {l.signals.soundbox_active_last_30}/30 · repayments from the {l.signals.repayment_source}</div>}
     </Card>
   )

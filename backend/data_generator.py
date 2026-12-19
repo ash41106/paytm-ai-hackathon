@@ -23,6 +23,18 @@ def today() -> date:
     return date.fromisoformat(pinned) if pinned else date.today()
 
 
+def now_utc():
+    """The app's "now": with PULSE_DEMO_DATE set, the pinned date combined with the real time of day (so ordering,
+    lockouts and TTLs still work); otherwise the system clock. Every engine and the DB use this, not the wall clock."""
+    from datetime import datetime, timezone
+    real = datetime.now(timezone.utc)
+    pinned = os.environ.get("PULSE_DEMO_DATE")
+    if not pinned:
+        return real
+    d = date.fromisoformat(pinned)
+    return real.replace(year=d.year, month=d.month, day=d.day)
+
+
 # The window ends yesterday so the charts look current; the seeded values do not depend on the date.
 END_DATE: date = today() - timedelta(days=1)
 START_DATE: date = END_DATE - timedelta(days=DAYS - 1)

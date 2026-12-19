@@ -729,8 +729,8 @@ def _window_repaid_fn(fc: dict, hist: list[float]):
 
 
 def _offer_plan(mid: str, uw: dict, sim: dict, fc: dict | None = None) -> dict:
-    from datetime import datetime, timezone
-    hour_ist = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).hour
+    from data_generator import now_utc
+    hour_ist = (now_utc() + timedelta(hours=5, minutes=30)).hour
     s = _settlements(mid)
     apr = sim["inputs"]["apr_pct"]
     return forecast_engine.offer_plan(fc or forecast_14d(mid), uw["limit"], sim["inputs"]["flex_pct"],

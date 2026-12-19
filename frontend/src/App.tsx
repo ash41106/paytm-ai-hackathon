@@ -3,6 +3,7 @@ import {
   Activity, BadgeIndianRupee, ChevronDown, Lock, ShieldCheck, ShieldOff, ShoppingCart, Store, UserCog,
 } from 'lucide-react'
 import { api, ApiError, setPrincipal, setRole as setApiRole, STAFF } from './api/client'
+import DemoTour, { type TourStep } from './components/DemoTour'
 import type { Analysis, ConsentStatus, MerchantId, Role } from './api/types'
 import MerchantView from './components/MerchantView'
 import RiskUnderwriterView from './components/RiskUnderwriterView'
@@ -28,6 +29,7 @@ export default function App() {
   const [merchant, setMerchant] = useState<MerchantId>('kirana_ramesh')
   const [role, setRole] = useState<Role>('MERCHANT')
   const [tab, setTab] = useState<TabId>('merchant')
+  const [tour, setTour] = useState(false)
   const [consent, setConsent] = useState<ConsentStatus | null>(null)
   const [analysis, setAnalysis] = useState<Analysis | null>(null)
   const [loading, setLoading] = useState(false)
@@ -149,6 +151,8 @@ export default function App() {
           </div>
         </div>
         <nav className="mx-auto flex max-w-[1400px] gap-1 px-6">
+          <button data-testid="start-tour" onClick={() => setTour(true)}
+            className="order-last ml-auto my-1.5 rounded-lg bg-cyan px-3 py-1 text-xs font-bold text-navy">▶ Demo tour</button>
           {TABS.map(({ id, label, icon: Icon }) => (
             <button key={id} onClick={() => setTab(id)}
               className={`flex items-center gap-2 rounded-t-lg px-4 py-2.5 text-sm font-semibold transition ${
@@ -180,6 +184,11 @@ export default function App() {
       <footer className="mx-auto max-w-[1400px] px-6 pb-8 text-center text-xs text-slate-400">
         Paytm acts only as a Lending Service Provider. All loans are originated by RBI-regulated NBFC partners (simulated). Every number on this page is computed live by the FastAPI engine.
       </footer>
+      {tour && <DemoTour onClose={() => setTour(false)} onApply={(st: TourStep) => {
+        if (st.merchant) setMerchant(st.merchant)
+        changeRole(st.role)
+        setTab(st.tab as TabId)
+      }} />}
     </div>
   )
 }

@@ -185,7 +185,8 @@ def init_db() -> None:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    from data_generator import now_utc  # pinned by PULSE_DEMO_DATE in demos (reproducible numbers)
+    return now_utc()
 
 
 def _sha(s: str) -> str:

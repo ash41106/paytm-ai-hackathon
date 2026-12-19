@@ -51,18 +51,24 @@ flowchart LR
 ```
 
 ## Demo personas (deterministic seeds)
+All figures below come from `docs/demo_numbers.md` (generated from the live API by `scripts/gen_numbers.py`, as of
+`PULSE_DEMO_DATE=2026-12-19`).
+
 | Persona | Profile | Engine outcome |
 |---|---|---|
-| **Ramesh**, Gurugram kirana | ₹1.66L/mo GMV, 73% of sales from repeat customers, 88/90 days | Score **779** → auto-approved **₹60,000** |
-| **Priya**, Jaipur electronics | ₹2.8L/mo, 2.2× festive spike then -40% | Score **668** → ₹65K Flex-EDI: **7 fixed bounces → 0** |
-| **Vikram**, Noida "trader" | ₹3.2L/mo, 58% from a 5-handle loop | Fraud **85/100**, **36 loops**, **-113 pts** → rejected |
-| **Arjun**, Bengaluru salaried | ₹55k salary, ₹4,800 balance | Shortfall detected at checkout → pre-approved "Pay in 3" appears by itself in ~2–5 ms: only the shortfall is financed, ₹fee · all-in APR (XIRR) shown, KFS + cooling-off acknowledged, loan sanctioned |
+| **Ramesh**, Gurugram kirana | ₹1.66L/mo GMV, 73% of sales from repeat customers, 88/90 days | Score **779** → eligible with partner NBFCs (indicative) for **₹60,000**; no crunch; ladder at Entry |
+| **Priya**, Jaipur electronics | ₹2.8L/mo average, off-season now | Score **668** → ₹65K Flex-EDI: **7 fixed bounces → 0** in the last 30 days; crunch in 4 days → **₹36,000 no-fee Bridge**; ladder paused |
+| **Vikram**, Noida "trader" | Collections round-tripped with 5 handles | Fraud **82/100 BLOCK**, **4 time-ordered loops** → rejected with proof |
+| **Arjun**, Bengaluru salaried | ₹55k salary, ₹4,800 balance | Shortfall detected at checkout → "Pay in 3" in a few ms: ₹4,000 today + ₹8,000 credit, ₹120 fee, all-in APR 20.27% (XIRR), hash-bound KFS + UPI-Autopay mandate |
 
 ## 3-minute judge demo
-1. **Ramesh**: ₹60K pre-approved card → move the Flex-EDI slider → **View KFS & Accept** → tick cooling-off → sanctioned.
-2. **Priya** → **Risk & NBFC** tab (Risk Officer role): the Fixed vs Flex chart shows red bounce crosses and **0 Flex bounces**.
-3. **Vikram**: the red glowing loop graph and loop proof, with the -113 pts reason code. Then click **Revoke consent** in the top bar to show the backend blocking underwriting live.
-4. **Paytm Profit** tab: honest LSP/distributor unit economics: base ≈ ₹5 Cr a year (₹188 net per loan, PDs calibrated ×2.5), shown next to the scorecard model (₹18 Cr) and a CFO plan (about break-even), with bear/bull scenarios, a tornado chart and the levers to profit.
+Click **Demo tour** in the top bar: it switches persona and tab for you, one narrated step at a time.
+1. **Priya**: cash-flow heads-up → ₹36,000 no-fee Bridge → View Bridge KFS (₹0 fee, all-in = rate, hash-bound).
+2. **Priya**: Flex vs Fixed (7 bounces → 0), Trust Charter, total cost side by side.
+3. **Ramesh**: Credit Limit Ladder what-if: slide sales up and watch the next rung unlock.
+4. **Vikram** (Risk Officer): fraud graph BLOCK with loop proof; the review queue with maker-checker.
+5. **Arjun**: moment-of-need checkout, KFS, mandate, sanction.
+6. **Paytm Profit**: honest unit economics: base ≈ ₹5 Cr a year (₹167 net per loan), CFO plan ≈ break-even, levers to profit.
 
 ## Security controls that are actually enforced
 | Control | Where |

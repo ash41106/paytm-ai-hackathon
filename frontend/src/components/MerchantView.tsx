@@ -155,7 +155,7 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
               onView={(amount, lenderId) => { setOfferAmount(amount); setOfferPct(null); setBridge(true); setKfsLender(lenderId) }} />
           )}
 
-          {!rejected && a.merchant.id === merchantId && <LadderCard merchantId={merchantId} tick={a.latency_ms} />}
+          {!rejected && a.merchant.id === merchantId && <LadderCard merchantId={merchantId} tick={a.latency_ms} score={a.scorecard.score} />}
 
           <Card title={fraudReject ? 'Path to a fresh review' : rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
             {a.counterfactuals.length === 0 && (
