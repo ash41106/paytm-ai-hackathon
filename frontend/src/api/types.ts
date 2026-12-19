@@ -585,7 +585,8 @@ export interface LadderRung { rung: number; name: string; amount_inr: number; ba
 export interface Ladder {
   eligible: boolean; reason?: string; status?: 'ACTIVE' | 'PAUSED' | 'DOWNGRADED'; status_reasons?: string[]
   basis?: { avg90_monthly_inr: number; runrate30_monthly_inr: number; conservative_basis_inr: number; seasonal_merchant: boolean; growth_note: string }
-  on_time_streak_weeks?: number; current: { rung: number; name: string; amount_inr: number } | null; next: LadderRung | null
+  on_time_streak_weeks?: number; weeks?: { from: string; to: string; due_inr: number; collected_inr: number; progress_pct: number; sales_inr: number; on_time: boolean }[]
+  current: { rung: number; name: string; amount_inr: number } | null; next: LadderRung | null
   rungs: LadderRung[]; headline?: string | null; rules?: { pause: string; downgrade: string; caps: string }
   signals?: { gmv_growth_pct: number; soundbox_active_last_30: number; repayment_source: string }
 }

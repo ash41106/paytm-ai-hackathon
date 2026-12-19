@@ -117,6 +117,8 @@ export const api = {
     request<{ forecast: Forecast; proactive_offer: ProactiveOffer }>('GET', `/api/merchant/${id}/forecast${opening_cash !== undefined ? `?opening_cash=${opening_cash}` : ''}`),
   nudgeReport: () => request<NudgeReport>('GET', '/api/risk/nudges'),
   ladder: (id: MerchantId) => request<Ladder>('GET', `/api/merchant/${id}/ladder`),
+  ladderWhatIf: (id: MerchantId, monthly_sales: number, score: number) =>
+    request<Ladder & { label: string }>('GET', `/api/merchant/${id}/ladder/what-if?monthly_sales=${monthly_sales}&score=${score}`),
   ladderPolicy: () => request<LadderPolicy>('GET', '/api/risk/ladder-policy'),
   demoForceReview: (merchant_id: MerchantId, on: boolean) =>
     request<{ force_review: boolean }>('POST', '/api/risk/demo/force-review', { merchant_id, on }),

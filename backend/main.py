@@ -865,7 +865,7 @@ def risk_review_resolve(case_id: int, body: ReviewResolve, user: dict = Depends(
     return res
 
 
-def _ladder(merchant_id: str) -> dict:
+def _ladder(merchant_id: str, what_if: dict | None = None) -> dict:
     uw = _underwrite(merchant_id)
     hist = _settlements(merchant_id)
     last30, prev30 = sum(hist[-30:]), sum(hist[-60:-30])
@@ -884,19 +884,21 @@ def _ladder(merchant_id: str) -> dict:
         return unit_economics.model({**cfo, "avg_loan_ticket_inr": amt}, get_scorecard().pd_at)["an"]["net"] >= 0
 
     sanction = db.active_sanction(merchant_id)
-    expected_week = None
-    if uw["limit"] > 0:  # expected weekly deduction from the F3 plan of the current loan / limit
-        sim = _flex(merchant_id, uw)
-        expected_week = sim["avg_flex_deduction"] * 7
-    weeks = ladder_engine.weeks_from_ledger(db.list_collections(merchant_id), expected_week)
-    out = ladder_engine.ladder(uw["limit"], uw["decision"], uw["score"]["score"], avg90_monthly, last30,
+    flex_pct = _flex(merchant_id, uw)["inputs"]["flex_pct"] if uw["limit"] > 0 else None
+    weeks = ladder_engine.weeks_from_ledger(db.list_collections(merchant_id), flex_pct)
+    score = uw["score"]["score"]
+    if what_if:  # WHAT-IF only: same engine, hypothetical sales / score; never changes the real offer
+        avg90_monthly = last30 = float(what_if["monthly_sales"])
+        score = int(what_if["score"])
+    out = ladder_engine.ladder(uw["limit"], uw["decision"], score, avg90_monthly, last30,
                                weeks, growth, uw["features"]["cashflow_volatility_index"] > 0.6, active30,
-                               bool(fc.get("crunch_detected")), bool(uw["fraud"].get("refer_for_review")),
-                               bool(uw["bureau"].get("dpd90_last_12m")), afford_ok, econ_ok)
+                               bool(fc.get("crunch_detected")) and not what_if, bool(uw["fraud"].get("refer_for_review")),
+                               bool(uw["bureau"].get("dpd90_last_12m")), afford_ok, econ_ok,
+                               diversion_confirmed=db.demo_flag(merchant_id, "diversion_confirmed"))
     out["signals"] = {"gmv_growth_pct": round(growth, 1), "soundbox_active_last_30": active30,
-                      "expected_weekly_repayment_inr": round(expected_week, 2) if expected_week else None,
+                      "flex_pct_for_due": flex_pct, "what_if": bool(what_if),
                       "active_loan": bool(sanction),
-                      "repayment_source": "Flex collections ledger (F3) vs the F3 plan's expected weekly deduction"}
+                      "repayment_source": "Flex collections ledger (F3); due = flex_step on each day's actual sales"}
     return out
 
 
@@ -911,6 +913,18 @@ def merchant_ladder(merchant_id: MerchantId, user: Optional[dict] = Depends(curr
     check_owner(user, merchant_id)
     require_consent(merchant_id)
     return _ladder(merchant_id)
+
+
+@app.get("/api/merchant/{merchant_id}/ladder/what-if")
+def merchant_ladder_what_if(merchant_id: MerchantId, monthly_sales: float = Query(..., ge=0, le=50_000_000),
+                            score: int = Query(..., ge=300, le=900), user: Optional[dict] = Depends(current_user)):
+    """WHAT-IF: the same ladder engine with hypothetical monthly sales and score (no crunch assumed). Illustrative only:
+    the real limit and offers are unchanged."""
+    check_owner(user, merchant_id)
+    require_consent(merchant_id)
+    out = _ladder(merchant_id, {"monthly_sales": monthly_sales, "score": score})
+    out["label"] = "WHAT-IF (illustrative): your actual limit and offers are unchanged"
+    return out
 
 
 @app.get("/api/risk/ladder-policy")

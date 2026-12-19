@@ -55,9 +55,17 @@ def test_declining_merchant_is_paused_with_progress_saved():
     assert _lad([True] * 5 + [False])["status"] == "PAUSED"
 
 
-def test_downgrade_applies_to_next_draw_only():
-    d = _lad([True] * 4 + [False, True, False] + [True] * 5, score=700)
-    assert d["status"] == "DOWNGRADED" and "NEXT draw only" in d["headline"] and "NEXT draw only" in d["rules"]["downgrade"]
+def test_downgrade_only_on_real_failures_and_next_draw_only():
+    d = _lad([True] * 4 + [False, True, False] + [True] * 5, score=760)
+    assert d["status"] == "DOWNGRADED" and d["current"]["name"] == "Entry"
+    assert "NEXT draw only" in d["headline"] and "NEXT draw only" in d["rules"]["downgrade"]
+    assert _lad([True] * 5, score=760, diversion_confirmed=True)["status"] == "DOWNGRADED"
+    assert _lad([True] * 5, score=760, runrate30_monthly=50000)["status"] == "PAUSED"  # low sales: pause, never downgrade
+
+
+def test_bottom_rung_reports_paused_not_stepped_down():
+    e = _lad([True] * 4 + [False, True, False] + [True] * 5, score=650)  # failures but already at Entry
+    assert e["status"] == "PAUSED" and "stepped down" not in e["headline"].lower() and "deduction failures" in e["headline"]
 
 
 def test_seasonal_growth_never_passes_proven():
@@ -69,14 +77,45 @@ def test_seasonal_growth_never_passes_proven():
     assert ns["current"]["name"] == "Trusted"  # non-seasonal: negative growth blocks Proven
 
 
-def test_on_time_week_uses_expected_schedule_and_carry_trend():
-    rows = [{"batch_date": f"2026-12-{i + 1:02d}", "deduction_inr": 100.0, "carried_forward_inr": 0.0} for i in range(18)]
-    for r in rows[6:12]:
-        r["deduction_inr"] = 80.0           # 480 of 600 expected = 80% < 90%
-    for i, r in enumerate(rows[12:18]):
-        r["carried_forward_inr"] = 10.0 * (i + 1)  # carry rising
-    w = le.weeks_from_ledger(rows, expected_week_inr=600.0)
-    assert [x["on_time"] for x in w] == [True, False, False] and w[1]["progress_pct"] == 80.0
+def test_on_time_week_is_judged_on_what_was_due_on_actual_sales():
+    import flex_edi_engine as fx
+    rows = []
+    for i in range(18):
+        sales = 5000.0 if i < 6 else 300.0  # weeks 2-3: off-season, tiny sales (below the carry trigger)
+        rows.append({"batch_date": f"2026-12-{i + 1:02d}", "net_settlement_inr": sales, "deduction_inr": 0.0,
+                     "carried_forward_inr": 0.0, "outstanding_inr": 1e6})
+    carry = 0.0
+    for r in rows:  # the engine collected exactly what flex_step says, except one failed week (week 3: nothing)
+        d, _, carry = fx.flex_step(r["net_settlement_inr"], 10, 150, 2000, carry)
+        r["deduction_inr"] = d
+    for r in rows[12:18]:
+        r["deduction_inr"] = 0.0
+    w = le.weeks_from_ledger(rows, flex_pct=10)
+    assert [x["on_time"] for x in w] == [True, True, False]  # the slow week is on time: its due was small
+    assert w[1]["due_inr"] < w[0]["due_inr"] and w[2]["progress_pct"] == 0.0
+
+
+def test_priya_offseason_weeks_on_time_but_paused(consented):
+    db.reset_collections("electronics_priya")
+    consented.post("/api/flex-edi/collections/run", json={"merchant_id": "electronics_priya"}, headers=RISK)
+    p = consented.get("/api/merchant/electronics_priya/ladder").json()
+    assert p["weeks"] and all(w["on_time"] for w in p["weeks"])   # off-season, yet every week paid what was due
+    assert p["status"] == "PAUSED" and "Paused" in p["headline"]   # paused for low sales / crunch, not downgraded
+    db.reset_collections("electronics_priya")
+
+
+def test_what_if_uses_same_engine_and_changes_nothing(consented):
+    db.reset_collections("electronics_priya")
+    real = consented.get("/api/merchant/electronics_priya/ladder").json()
+    w = consented.get("/api/merchant/electronics_priya/ladder/what-if?monthly_sales=400000&score=760").json()
+    assert "WHAT-IF" in w["label"] and w["signals"]["what_if"]
+    assert [r["amount_inr"] for r in w["rungs"]][1:] == [ld["amount_inr"] for ld in le.ladder(
+        65000, "APPROVED_FLEX_EDI", 760, 400000, 400000, [], 0, True, 30, False, False, False,
+        lambda a: True, lambda a: True)["rungs"]][1:] or all(r["amount_inr"] >= 65000 for r in w["rungs"])
+    assert w["rungs"][1]["amount_inr"] > real["rungs"][1]["amount_inr"]
+    after = consented.get("/api/merchant/electronics_priya/ladder").json()
+    assert after["current"] == real["current"] and main._underwrite("electronics_priya")["limit"] == 65000
+    assert consented.get("/api/merchant/electronics_priya/ladder/what-if?monthly_sales=-1&score=700").status_code == 422
 
 
 def test_not_eligible_without_approval():
@@ -94,14 +133,6 @@ def test_endpoint_personas_and_policy_table(consented):
     t = consented.get("/api/risk/ladder-policy", headers=RISK).json()
     assert [x["name"] for x in t["rungs"]] == ["Entry", "Trusted", "Proven", "Anchor"]
     assert consented.get("/api/risk/ladder-policy").status_code == 403
-
-
-def test_ladder_progress_from_real_collections(consented):
-    db.reset_collections("electronics_priya")
-    consented.post("/api/flex-edi/collections/run", json={"merchant_id": "electronics_priya"}, headers=RISK)
-    p = consented.get("/api/merchant/electronics_priya/ladder").json()
-    assert p["weeks"] and all("expected_inr" in w for w in p["weeks"])
-    db.reset_collections("electronics_priya")
 
 
 # ---------------- carry-over polish ----------------

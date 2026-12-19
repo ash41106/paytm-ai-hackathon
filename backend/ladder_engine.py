@@ -10,10 +10,11 @@ Amount of a rung = the score band it requires (its share of monthly GMV, at most
 so a rung never exceeds the share of the band the merchant's score qualifies for, and never outruns current sales.
 Further caps: ₹5 lakh; Flex affordability (15% repays within 180 days on 20%-lower sales); economics (Paytm net ≥ 0
 under the F8 CFO plan: PD ×3, LGD 70%, no Flex credit). Rounded down to ₹5,000.
-On-time week (from the F3 collections ledger): collected ≥ 90% of the expected weekly deduction from the F3 plan AND
-the carried-forward balance did not rise over the week.
-PAUSE (no step-up, progress saved): any forecast crunch, a run-rate more than 20% below the 90-day average, a fraud
-review, or a missed week in the last 2. DOWNGRADE one rung: 2+ missed weeks in the last 8, or a bureau 90+ DPD flag.
+On-time week (from the F3 collections ledger): Flex collected ≥ 95% of what was DUE that week, where due = the F3
+flex_step on each day's ACTUAL net sales (so a slow week has a small due and is never "missed": Trust Charter).
+PAUSE (no step-up, progress saved): any forecast crunch, a run-rate more than 20% below the 90-day average (low sales),
+a fraud review, or a deduction failure in the last 2 weeks. DOWNGRADE one rung only on REAL failures: 2+ deduction
+failures in the last 8 weeks, a bureau 90+ DPD flag, or an ops-confirmed sales diversion (at the bottom rung: PAUSED).
 A downgrade applies to the NEXT draw only, never to a balance already drawn.
 Growth for seasonal merchants (volatility index > 0.6) is NOT used: 90 days cannot separate season from trend, so the
 score band decides instead.
@@ -32,7 +33,7 @@ RUNGS = [
 ]
 TOP_SHARE, MAX_LIMIT, STEP = 0.38, 500_000, 5000
 WEEK_BATCHES = 6
-ON_TIME_RATIO = 0.90
+ON_TIME_RATIO = 0.95
 RUNRATE_DROP = 0.20
 
 
@@ -43,21 +44,27 @@ def band_index(score: int) -> int:
     return len(BANDS) - 1
 
 
-def weeks_from_ledger(rows: list[dict], expected_week_inr: float | None = None) -> list[dict]:
-    """Weeks of the collections ledger (oldest first). On time = collected ≥ 90% of the expected weekly deduction (F3 plan)
-    and the carry-forward balance did not rise during the week."""
-    out = []
+def weeks_from_ledger(rows: list[dict], flex_pct: float | None = None, floor: float = 150.0, cap: float = 2000.0) -> list[dict]:
+    """Weeks of the collections ledger (oldest first). DUE = Σ over the week of the F3 flex_step on each batch's ACTUAL
+    net sales (incl. catch-up, never more than the outstanding). On time = collected ≥ 95% of due. Low sales lower
+    the due itself (Trust Charter: ₹0 on no-sale days), so a slow week is never a missed week."""
+    import flex_edi_engine as fx
+    out, carry = [], 0.0
     for i in range(0, len(rows) - len(rows) % WEEK_BATCHES, WEEK_BATCHES):
         w = rows[i:i + WEEK_BATCHES]
-        coll = sum(r["deduction_inr"] for r in w)
-        carry_start = rows[i - 1]["carried_forward_inr"] if i else 0.0
-        carry_end = w[-1]["carried_forward_inr"]
-        exp = expected_week_inr or 0.0
-        progress = coll / exp if exp else (1.0 if coll > 0 else 0.0)
-        on_time = progress >= ON_TIME_RATIO and carry_end <= carry_start + 1.0
-        out.append({"from": w[0]["batch_date"], "to": w[-1]["batch_date"], "collected_inr": round(coll, 2),
-                    "expected_inr": round(exp, 2), "progress_pct": round(progress * 100, 1),
-                    "carry_start_inr": round(carry_start, 2), "carry_end_inr": round(carry_end, 2), "on_time": on_time})
+        due = coll = 0.0
+        for r in w:
+            outstanding_before = r["outstanding_inr"] + r["deduction_inr"] if "outstanding_inr" in r else float("inf")
+            if flex_pct is not None:
+                d, _, carry = fx.flex_step(r["net_settlement_inr"], flex_pct, floor, cap, carry)
+                due += min(d, outstanding_before)
+            else:
+                due += r["deduction_inr"]
+            coll += r["deduction_inr"]
+        ratio = coll / due if due > 0 else 1.0
+        out.append({"from": w[0]["batch_date"], "to": w[-1]["batch_date"], "due_inr": round(due, 2),
+                    "collected_inr": round(coll, 2), "progress_pct": round(ratio * 100, 1),
+                    "sales_inr": round(sum(r["net_settlement_inr"] for r in w), 2), "on_time": ratio >= ON_TIME_RATIO})
     return out
 
 
@@ -72,7 +79,8 @@ def streak(weeks: list[dict]) -> int:
 
 def ladder(base_limit: int, decision: str, score: int, avg90_monthly: float, runrate30_monthly: float,
            weeks: list[dict], growth_pct: float, seasonal: bool, active_30: int, crunch: bool, refer: bool,
-           bureau_dpd: bool, afford_ok: Callable[[float], bool], econ_ok: Callable[[float], bool]) -> dict[str, Any]:
+           bureau_dpd: bool, afford_ok: Callable[[float], bool], econ_ok: Callable[[float], bool],
+           diversion_confirmed: bool = False) -> dict[str, Any]:
     if base_limit <= 0 or decision not in ("AUTO_APPROVED", "APPROVED_FLEX_EDI", "APPROVED_STARTER"):
         return {"eligible": False, "reason": "No approved limit yet: the ladder starts after the first approval.",
                 "rungs": [], "current": None, "next": None}
@@ -95,8 +103,8 @@ def ladder(base_limit: int, decision: str, score: int, avg90_monthly: float, run
                     capped.append("affordability / CFO-plan economics")
                 amt -= STEP
             amt = max(int(amt), base_limit)  # a rung never shows less than the limit already approved
-            crit.append({"id": "on_time_weeks", "label": f"{r['weeks']} on-time weeks in a row (≥ 90% of the expected "
-                         f"repayment, carry-forward not rising)", "current": st, "target": r["weeks"],
+            crit.append({"id": "on_time_weeks", "label": f"{r['weeks']} on-time weeks in a row (Flex collected ≥ 95% of "
+                         f"what was due on that week's actual sales)", "current": st, "target": r["weeks"],
                          "met": st >= r["weeks"], "progress_pct": round(min(100.0, st / r["weeks"] * 100), 1)})
             if r["active_min"]:
                 crit.append({"id": "soundbox_active", "label": f"Soundbox active ≥ {r['active_min']} of the last 30 days",
@@ -120,10 +128,15 @@ def ladder(base_limit: int, decision: str, score: int, avg90_monthly: float, run
     missed_recent = sum(1 for w in weeks[-2:] if not w["on_time"])
     missed_8 = sum(1 for w in weeks[-8:] if not w["on_time"])
     status, why = "ACTIVE", []
-    if bureau_dpd or missed_8 >= 2:
-        status = "DOWNGRADED"
-        why.append("2+ missed weeks in the last 8" if missed_8 >= 2 else "bureau 90+ DPD flag")
-        earned = max(0, earned - 1)
+    failures = ([f"{missed_8} deduction failures in the last 8 weeks"] if missed_8 >= 2 else []) + \
+        (["bureau 90+ DPD flag"] if bureau_dpd else []) + (["confirmed sales diversion"] if diversion_confirmed else [])
+    if failures:  # real failures only; low sales never downgrade (they only pause)
+        why += failures
+        if earned > 0:
+            status = "DOWNGRADED"
+            earned -= 1
+        else:
+            status = "PAUSED"   # already at the bottom rung: nothing to step down from
     pause = []
     if crunch:
         pause.append("a cash crunch is forecast in the next 14 days")
@@ -131,15 +144,15 @@ def ladder(base_limit: int, decision: str, score: int, avg90_monthly: float, run
         pause.append(f"sales over the last 30 days are {100 * (1 - runrate30_monthly / avg90_monthly):.0f}% below the 90-day average")
     if refer:
         pause.append("the account is under fraud review")
-    if missed_recent:
-        pause.append("a missed repayment week in the last 2 weeks")
+    if missed_recent and not failures:
+        pause.append("a deduction failure in the last 2 weeks")
     if pause and status == "ACTIVE":
         status = "PAUSED"
     why += pause
     current = rungs[earned]
     nxt = next((r for r in rungs[earned + 1:]), None)
     if status == "PAUSED":
-        headline = f"Paused while sales recover; progress saved ({st} on-time week(s) kept). Why: {'; '.join(pause)}."
+        headline = f"Paused; progress saved ({st} on-time week(s) kept). Why: {'; '.join(why)}."
     elif status == "DOWNGRADED":
         headline = (f"Stepped down one rung ({'; '.join(why)}). This applies to your NEXT draw only, never to the "
                     f"balance you already drew.")
@@ -162,9 +175,10 @@ def ladder(base_limit: int, decision: str, score: int, avg90_monthly: float, run
                       "growth_note": ("Growth not used: seasonal merchant and no year-on-year data; the score band decides."
                                       if seasonal else "Growth = last 30 vs prior 30 days (non-seasonal merchant).")},
             "rules": {"pause": "Any forecast crunch, sales run-rate > 20% below the 90-day average, fraud review, or a "
-                               "missed week in the last 2: no step-up, progress saved.",
-                      "downgrade": "2+ missed weeks in the last 8 or a bureau 90+ DPD flag: down one rung, applied to the "
-                                   "NEXT draw only, never to a balance already drawn.",
+                               "deduction failure in the last 2 weeks: no step-up, progress saved.",
+                      "downgrade": "Only real failures (2+ deduction failures in 8 weeks, a bureau 90+ DPD flag, or an "
+                                   "ops-confirmed sales diversion): down one rung, applied to the NEXT draw only, never to a "
+                                   "balance already drawn. Low sales only pause.",
                       "caps": "Rung = its required score band's share (≤ 38%) × min(90-day avg, 30-day run-rate) monthly "
                               "sales; ≤ ₹5 lakh; Flex affordability on 20%-lower sales; Paytm net ≥ 0 under the F8 CFO plan."}}
 
