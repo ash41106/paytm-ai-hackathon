@@ -264,7 +264,7 @@ def offer_plan(fc: dict, limit: int, flex_pct: float, avg_daily_sales: float, ha
                 "fee_note": "Processing fee waived by the lender for crunch bridges (simulated lender terms); "
                             f"at most one bridge per {BRIDGE_MIN_GAP_DAYS} days.",
                 "headline": ((f"Bridge ₹{amount:,} for the crunch" + (f" (up to ₹{upper:,} if sales stay slow)" if upper > amount else ""))
-                             if amount else f"Your expected sales cover the payments; a ₹{upper:,} bridge is ready if sales stay slow")
+                             if amount else f"No loan needed: your expected sales cover the payments. Standby bridge up to ₹{upper:,} if sales stay slow")
                             + (f": about ₹{repaid_win:,.0f} is repaid from your sales by {window_end.isoformat()}; the rest "
                                f"continues on Flex-EDI (~{exp_days} days in total) unless you prepay, free. No fee."
                                if repaid_win is not None and exp_days else

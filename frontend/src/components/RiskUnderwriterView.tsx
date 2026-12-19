@@ -5,7 +5,7 @@ import {
 } from 'recharts'
 import { AlertOctagon, BarChart3, Database, GitFork, Link2, ShieldAlert, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
 import { api, ApiError, inr, inrShort, pct } from '../api/client'
-import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, MerchantId, NudgeReport, ReviewQueue, Role } from '../api/types'
+import type { Analysis, AuditResponse, CollectionsRun, FraudGraph, LadderPolicy, MerchantId, NudgeReport, ReviewQueue, Role } from '../api/types'
 import { Badge, Card, ErrorBox, Kpi, Spinner } from './ui'
 import FraudGraphCanvas from './FraudGraphCanvas'
 import { CostCompare, MaxTenureWarning } from './FlexParts'
@@ -237,6 +237,7 @@ export default function RiskUnderwriterView({ analysis, merchantId, role, auditT
       </div>
 
       {isRisk && <ReviewQueuePanel tick={auditTick} onResolved={loadAudit} />}
+      {isRisk && <LadderPolicyAndDemo merchantId={merchantId} onChanged={loadAudit} />}
 
       <Card title="Immutable audit trail & DPDP consent ledger" icon={<Database className="h-4 w-4 text-cyan" />}
         right={audit && (audit.chain.valid
@@ -430,5 +431,33 @@ function AnchorBar() {
       <button onClick={() => run(false)} className="rounded bg-white px-2 py-1 font-semibold text-navy ring-1 ring-slate-200">Verify anchor</button>
       <span>{msg ?? 'HMAC-signed chain-head checkpoints → WORM-STUB file (production: S3 Object Lock, separate account).'}</span>
     </div>
+  )
+}
+
+function LadderPolicyAndDemo({ merchantId, onChanged }: { merchantId: MerchantId; onChanged: () => void }) {
+  const [p, setP] = useState<LadderPolicy | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  useEffect(() => { api.ladderPolicy().then(setP).catch(() => setP(null)) }, [])
+  const toggle = (on: boolean) => api.demoForceReview(merchantId, on)
+    .then(() => { setMsg(on ? `${merchantId} sent to the review queue (demo). Re-open the Merchant tab to see the under-review card.` : 'Demo review cleared.'); onChanged() })
+    .catch((e) => setMsg(e instanceof ApiError ? e.message : String(e)))
+  return (
+    <Card title="Credit Limit Ladder policy" icon={<BarChart3 className="h-4 w-4 text-cyan" />}
+      right={<div className="flex gap-1 text-xs">
+        <button data-testid="demo-review-on" onClick={() => toggle(true)} className="rounded bg-amber-500 px-2 py-1 font-semibold text-white">Demo: send to review</button>
+        <button data-testid="demo-review-off" onClick={() => toggle(false)} className="rounded bg-canvas px-2 py-1 font-semibold text-slate-600">Clear demo review</button>
+      </div>}>
+      {msg && <div className="mb-2 text-xs text-slate-600">{msg}</div>}
+      {p && (
+        <table data-testid="ladder-policy" className="w-full text-left text-xs">
+          <thead className="text-[11px] uppercase text-slate-500"><tr><th>Rung</th><th>Uplift on policy limit</th><th>On-time weeks</th><th>Soundbox active /30</th><th>Sales growth</th><th>Score</th></tr></thead>
+          <tbody>{p.rungs.map((r) => (
+            <tr key={r.rung} className="border-t border-slate-100"><td className="py-1 font-semibold">{r.name}</td><td>+{r.uplift_pct}%</td><td>{r.on_time_weeks || '—'}</td>
+              <td>{r.soundbox_active_min_of_30 || '—'}</td><td>{r.gmv_growth_min_pct === null ? '—' : `≥ ${r.gmv_growth_min_pct}%`}</td><td>{r.score_min ?? '—'}</td></tr>))}
+          </tbody>
+        </table>
+      )}
+      <div className="mt-2 text-[11px] text-slate-500">Caps on every rung: 38% of monthly GMV (top policy band), ₹5 lakh, Flex affordability on 20%-lower sales, Paytm net per loan ≥ 0 (F8 base). Freeze on fraud review, a missed week in the last 2, or a crunch larger than the limit; downgrade one rung on 2+ missed weeks in 8 or bureau 90+ DPD.</div>
+    </Card>
   )
 }

@@ -158,6 +158,11 @@ def init_db() -> None:
             last_audit_at TEXT,
             unaudited INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS demo_flags (
+            merchant_id TEXT NOT NULL,
+            flag TEXT NOT NULL,
+            PRIMARY KEY (merchant_id, flag)
+        );
         CREATE TABLE IF NOT EXISTS flex_collections (
             collection_id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL,
@@ -741,3 +746,22 @@ def login_failed(username: str) -> dict[str, Any]:
 def login_succeeded(username: str) -> None:
     with _lock, _conn() as c:
         c.execute("UPDATE login_attempts SET failures = 0, locked_until = NULL WHERE username = ?", (username,))
+
+
+def list_collections(merchant_id: str) -> list[dict[str, Any]]:
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT * FROM flex_collections WHERE merchant_id = ? ORDER BY batch_date", (merchant_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def demo_flag(merchant_id: str, flag: str) -> bool:
+    with _lock, _conn() as c:
+        return c.execute("SELECT 1 FROM demo_flags WHERE merchant_id = ? AND flag = ?", (merchant_id, flag)).fetchone() is not None
+
+
+def set_demo_flag(merchant_id: str, flag: str, on: bool) -> None:
+    with _lock, _conn() as c:
+        if on:
+            c.execute("INSERT OR IGNORE INTO demo_flags (merchant_id, flag) VALUES (?, ?)", (merchant_id, flag))
+        else:
+            c.execute("DELETE FROM demo_flags WHERE merchant_id = ? AND flag = ?", (merchant_id, flag))

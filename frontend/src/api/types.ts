@@ -514,12 +514,13 @@ export interface Economics {
     all_in_apr_pct: number; within_apr_cap: boolean; paytm_fee_share_inr: number; paytm_interest_share_inr: number
     paytm_collection_fee_inr: number; bridge_fee_forgone_inr: number; dlg_payout_inr: number; cost_to_serve_inr: number
     cost_to_serve_breakdown: Record<string, number>; net_inr: number; net_margin_bps_of_ticket: number
+    scoring_allocated_inr: number; net_definition: string
     pd_annual_pct: number; pd_per_loan_pct: number; expected_loss_rate_pct: number; annual_credit_cost_pct: number; pd_multiplier: number
   }
   annual: {
     eligible_merchants: number; borrowers: number; loans: number; cycles_per_borrower: number; disbursed_cr: number
     revenue_cr: number; dlg_payout_cr: number; cost_to_serve_cr: number; scoring_cost_cr: number; net_cr: number
-    dlg_capital_cr: number; return_on_dlg_capital_pct: number | null
+    dlg_deposit_cash_cr: number; dlg_topup_cash_cr: number; dlg_cash_note: string
     pool_losses_cr: number; lender_bears_cr: number; paytm_share_of_losses_pct: number
   }
   views: Record<'model_scorecard' | 'cfo_plan', { annual_net_cr: number; net_per_loan_inr: number; loss_rate_pct: number; annual_credit_cost_pct: number; pd_multiplier: number }>
@@ -578,3 +579,13 @@ export interface NudgeReport {
   nudges: { id: number; merchant_id: string; crunch_start: string; send_on: string; channels: string; amount_inr: number; taken_up: number | null; crunch_happened: number | null }[]
   sent: number; take_up_rate: number | null; crunch_precision: number | null; judged: number; definition: string
 }
+
+export interface LadderCriterion { id: string; label: string; current: number; target: number; met: boolean; progress_pct: number }
+export interface LadderRung { rung: number; name: string; uplift_pct: number; amount_inr: number; criteria: LadderCriterion[]; all_met: boolean; capped_by: string[] }
+export interface Ladder {
+  eligible: boolean; reason?: string; status?: 'ACTIVE' | 'FROZEN' | 'DOWNGRADED'; status_reasons?: string[]
+  on_time_streak_weeks?: number; current: { rung: number; name: string; amount_inr: number } | null; next: LadderRung | null
+  rungs: LadderRung[]; headline?: string | null; rules?: { freeze: string; downgrade: string; caps: string }
+  signals?: { gmv_growth_pct: number; soundbox_active_last_30: number; repayment_source: string }
+}
+export interface LadderPolicy { rungs: { rung: number; name: string; uplift_pct: number; on_time_weeks: number; soundbox_active_min_of_30: number; gmv_growth_min_pct: number | null; score_min: number | null }[] }

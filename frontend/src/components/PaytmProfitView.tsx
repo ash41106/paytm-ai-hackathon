@@ -91,7 +91,7 @@ export default function PaytmProfitView() {
               <Kpi label={`Annual net (${input.scenario})`} value={cr(an!.net_cr)} sub={`${an!.loans.toLocaleString('en-IN')} loans · ${cr(an!.disbursed_cr)} disbursed`} tone={an!.net_cr > 0 ? 'ok' : 'warn'} />
               <Kpi label="Net per loan" value={inr(pl!.net_inr)} sub={`${pl!.net_margin_bps_of_ticket} bps of ticket`} tone={pl!.net_inr > 0 ? 'ok' : 'warn'} />
               <Kpi label="Credit cost" value={`${pl!.annual_credit_cost_pct}% / yr`} sub={`${pl!.expected_loss_rate_pct}% per ${pl!.tenure_days}-day loan · break-even ${data.break_even.loss_rate_pct ?? '∞'}%`} tone={data.break_even.headroom_x !== null && data.break_even.headroom_x < 1.5 ? 'warn' : 'ok'} />
-              <Kpi label="Return on DLG capital" value={an!.return_on_dlg_capital_pct === null ? 'n/a' : `${an!.return_on_dlg_capital_pct}%`} sub={`DLG capital ${cr(an!.dlg_capital_cr)}`} />
+              <Kpi label="DLG cash Paytm posts" value={cr(an!.dlg_deposit_cash_cr)} sub={`deposit · top-up ${cr(an!.dlg_topup_cash_cr)} / yr`} />
             </div>
             <Card title="Model (scorecard) vs CFO plan" icon={<Info className="h-4 w-4 text-cyan" />}>
               <table data-testid="views" className="w-full text-xs">
@@ -126,6 +126,7 @@ export default function PaytmProfitView() {
                     ['+ Collection fee', inr(pl!.paytm_collection_fee_inr, 2)],
                     ['− DLG payout (expected)', inr(pl!.dlg_payout_inr, 2)],
                     ['− Cost to serve', inr(pl!.cost_to_serve_inr, 2)],
+                    ['− Scoring (allocated)', inr(pl!.scoring_allocated_inr, 2)],
                     ['(Bridge fee forgone, already excluded)', inr(pl!.bridge_fee_forgone_inr, 2)],
                     ['= Paytm net per loan', inr(pl!.net_inr, 2)],
                   ] as [string, string][]).map(([k, v]) => (
@@ -133,7 +134,8 @@ export default function PaytmProfitView() {
                   ))}
                 </tbody>
               </table>
-              <div className="mt-2 text-[11px] text-slate-500">Cost to serve: {Object.entries(pl!.cost_to_serve_breakdown).map(([k, v]) => `${k} ₹${v}`).join(' · ')}</div>
+              <div className="mt-2 text-[11px] text-slate-600">{pl!.net_definition} {an!.dlg_cash_note}</div>
+              <div className="mt-1 text-[11px] text-slate-500">Cost to serve: {Object.entries(pl!.cost_to_serve_breakdown).map(([k, v]) => `${k} ₹${v}`).join(' · ')}</div>
               <ul className="mt-2 list-disc pl-4 text-[11px] text-slate-500">{data.who_pays.map((w) => <li key={w}>{w}</li>)}</ul>
             </Card>
             <div className="grid gap-5 xl:grid-cols-2">

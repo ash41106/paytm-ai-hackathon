@@ -24,13 +24,16 @@ def test_base_case_recompute_by_hand():
     lr = pl["expected_loss_rate_pct"] / 100
     assert pl["paytm_interest_share_inr"] == pytest.approx(interest * (1 - lr) * BASE["interest_share_pct"] / 100, abs=0.05)
     assert pl["paytm_collection_fee_inr"] == pytest.approx((t + interest) * (1 - lr) * BASE["collection_fee_pct"] / 100, abs=0.05)
-    net = pl["paytm_fee_share_inr"] + pl["paytm_interest_share_inr"] + pl["paytm_collection_fee_inr"] - pl["dlg_payout_inr"] - pl["cost_to_serve_inr"]
-    assert pl["net_inr"] == pytest.approx(net, abs=0.05)
+    net = (pl["paytm_fee_share_inr"] + pl["paytm_interest_share_inr"] + pl["paytm_collection_fee_inr"] - pl["dlg_payout_inr"]
+           - pl["cost_to_serve_inr"] - pl["scoring_allocated_inr"])
+    assert pl["net_inr"] == pytest.approx(net, abs=0.05) and "allocated scoring" in pl["net_definition"]
     assert sum(pl["cost_to_serve_breakdown"].values()) == pytest.approx(BASE["cost_to_serve_inr"], abs=0.05)
     cycles = 1 + (365 / BASE["tenure_days"] - 1) * BASE["repeat_pct"] / 100
     loans = BASE["active_soundbox_merchants"] * 0.35 * 0.12 * cycles
     assert an["loans"] == int(loans)
-    assert an["net_cr"] == pytest.approx((loans * pl["net_inr"] - BASE["active_soundbox_merchants"] * 0.35 * 6) / 1e7, abs=0.02)
+    assert an["net_cr"] == pytest.approx(loans * pl["net_inr"] / 1e7, abs=0.02)  # one definition
+    assert pl["scoring_allocated_inr"] == pytest.approx(BASE["active_soundbox_merchants"] * 0.35 * 6 / loans, abs=0.01)
+    assert an["dlg_topup_cash_cr"] == an["dlg_payout_cr"] and an["dlg_deposit_cash_cr"] > 0 and "return_on_dlg_capital_pct" not in an
     assert pl["within_apr_cap"] and pl["all_in_apr_pct"] <= 36
 
 

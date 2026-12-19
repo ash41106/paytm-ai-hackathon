@@ -21,6 +21,7 @@ import collections_engine
 import database as db
 import flex_edi_engine
 import kfs_engine
+import ladder_engine
 import unit_economics
 from data_generator import DAYS, PERSONAS, START_DATE, daily_settlements, get_transactions
 from feature_engine import compute_features
@@ -175,8 +176,17 @@ def _with_review(mid: str, fraud: dict) -> dict:
             "evidence": fraud["evidence"] + [note]}
 
 
+def _demo_forced_review(mid: str, fraud: dict) -> dict:
+    """Demo toggle (non-production): force a fraud REFER so the under-review flow can be shown live."""
+    if not db.demo_flag(mid, "force_review") or fraud.get("decision") == "BLOCK":
+        return fraud
+    rc = [{"code": "FG00_DEMO", "text": "Review forced by the demo toggle (not a model finding)"}]
+    return {**fraud, "decision": "REFER", "refer_for_review": True, "is_fraud_flagged": False,
+            "reason_codes": rc + fraud.get("reason_codes", []), "evidence": [rc[0]["text"]] + fraud.get("evidence", [])}
+
+
 def _underwrite(mid: str) -> dict:
-    return underwrite_profile(compute_features(mid), _with_review(mid, analyze_fraud(mid)))
+    return underwrite_profile(compute_features(mid), _with_review(mid, _demo_forced_review(mid, analyze_fraud(mid))))
 
 
 @lru_cache(maxsize=8)
@@ -427,7 +437,7 @@ def _bridge_kfs(merchant_id: str, lender_id: str, amount: Optional[int], lang: s
                  "scenarios": [
                      {"scenario": f"bridge window ({days} days)", "days": days, "interest_inr": interest,
                       "total_inr": round(amount + interest, 2), "apr_all_in_pct": round(apr, 2)},
-                     {"scenario": "balance continues on Flex-EDI (expected)", "days": cont["expected_days"],
+                     {"scenario": "balance continues on Flex-EDI (expected; days in total)", "days": cont["expected_days"],
                       "interest_inr": cont["expected_interest_inr"], "total_inr": cont["expected_total_repayable"],
                       "apr_all_in_pct": round(apr, 2)}],
                  "scenario_note": "No fee, simple interest: the all-in APR equals the rate whatever the tenure; "
@@ -853,6 +863,70 @@ def risk_review_resolve(case_id: int, body: ReviewResolve, user: dict = Depends(
     db.append_audit("FRAUD_REVIEW_RESOLVED", res["subject"], model_version="review-queue-v1", decision=body.outcome,
                     reason_codes=[body.note], details={"case_id": case_id, "reviewer": user["sub"], **approvals})
     return res
+
+
+def _ladder(merchant_id: str) -> dict:
+    uw = _underwrite(merchant_id)
+    hist = _settlements(merchant_id)
+    last30, prev30 = sum(hist[-30:]), sum(hist[-60:-30])
+    growth = (last30 / prev30 - 1) * 100 if prev30 else 0.0
+    active30 = sum(1 for v in hist[-30:] if v > 0)
+    fc = forecast_14d(merchant_id)
+    apr = uw["apr"] or apr_for(uw["score"]["score"])
+    stressed = [v * 0.8 for v in hist]
+    econ = main_econ_defaults()
+
+    def afford_ok(amt: float) -> bool:
+        return not flex_edi_engine.plan(stressed, amt, apr, flex_edi_engine.FLEX_MAX)["hits_max_tenure"]
+
+    def econ_ok(amt: float) -> bool:
+        m = unit_economics.model({**econ, "avg_loan_ticket_inr": amt, "band_mix": unit_economics.DEFAULT_BAND_MIX},
+                                 get_scorecard().pd_at)
+        return m["an"]["net"] >= 0
+
+    weeks = ladder_engine.weeks_from_ledger(db.list_collections(merchant_id))
+    out = ladder_engine.ladder(uw["limit"], uw["decision"], uw["score"]["score"], uw["features"]["monthly_gmv"], weeks,
+                               growth, active30, fc["crunch_gap_inr"] if fc.get("crunch_detected") else 0.0,
+                               bool(uw["fraud"].get("refer_for_review")), bool(uw["bureau"].get("dpd90_last_12m")),
+                               afford_ok, econ_ok)
+    out["signals"] = {"gmv_growth_pct": round(growth, 1), "soundbox_active_last_30": active30,
+                      "repayment_source": "Flex collections ledger (F3); run the modelled collections to see progress"}
+    return out
+
+
+def main_econ_defaults() -> dict:
+    p = EconomicsRequest().model_dump()
+    p.pop("scenario")
+    return p
+
+
+@app.get("/api/merchant/{merchant_id}/ladder")
+def merchant_ladder(merchant_id: MerchantId, user: Optional[dict] = Depends(current_user)):
+    check_owner(user, merchant_id)
+    require_consent(merchant_id)
+    return _ladder(merchant_id)
+
+
+@app.get("/api/risk/ladder-policy")
+def ladder_policy(user: dict = Depends(require_staff)):
+    return {"rungs": ladder_engine.policy_table(), "caps": ladder_engine.ladder.__doc__ or "",
+            "rules": ladder_engine.__doc__}
+
+
+class DemoReviewToggle(Strict):
+    merchant_id: MerchantId
+    on: bool
+
+
+@app.post("/api/risk/demo/force-review")
+def demo_force_review(body: DemoReviewToggle, user: dict = Depends(require_staff)):
+    """DEMO ONLY (disabled in production): send a merchant to the fraud review queue to show the under-review card."""
+    if os.environ.get("PULSE_ENV", "demo").lower() == "production":
+        raise HTTPException(status_code=404, detail="Not available in production")
+    db.set_demo_flag(body.merchant_id, "force_review", body.on)
+    db.append_audit("DEMO_FORCE_REVIEW", mask_upi(PERSONAS[body.merchant_id]["upi"]), decision="ON" if body.on else "OFF",
+                    details={"by": user["sub"]})
+    return {"merchant_id": body.merchant_id, "force_review": body.on}
 
 
 @app.get("/api/risk/model-card")

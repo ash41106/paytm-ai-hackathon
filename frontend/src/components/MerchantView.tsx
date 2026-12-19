@@ -7,6 +7,7 @@ import type { Analysis, FlexSim, LenderId, MerchantId, Offer } from '../api/type
 import { Badge, Card, Kpi, ScoreGauge } from './ui'
 import KfsModal from './KfsModal'
 import ProactiveOfferCard from './ProactiveOfferCard'
+import LadderCard from './LadderCard'
 import { CostCompare, MaxTenureWarning, TrustCharter } from './FlexParts'
 
 export default function MerchantView({ analysis, merchantId, onAccepted }: {
@@ -153,6 +154,8 @@ export default function MerchantView({ analysis, merchantId, onAccepted }: {
             <ProactiveOfferCard merchantId={merchantId} initial={a.proactive_offer} forecast={a.forecast}
               onView={(amount, lenderId) => { setOfferAmount(amount); setOfferPct(null); setBridge(true); setKfsLender(lenderId) }} />
           )}
+
+          {!rejected && <LadderCard merchantId={merchantId} tick={a.latency_ms} />}
 
           <Card title={fraudReject ? 'Path to a fresh review' : rejected ? 'Path to eligibility' : 'Unlock a higher limit'} icon={<Lightbulb className="h-4 w-4 text-warn" />}>
             {a.counterfactuals.length === 0 && (

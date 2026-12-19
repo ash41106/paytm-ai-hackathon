@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { TrendingDown } from 'lucide-react'
 import { api, ApiError, inr } from '../api/client'
+import { Badge } from './ui'
 import type { Forecast, LenderId, MerchantId, ProactiveOffer } from '../api/types'
 
 /** Right-sized, right-timed offer: expected-gap default, slow-sales upper option, free early-repay bridge,
@@ -46,6 +47,7 @@ export default function ProactiveOfferCard({ merchantId, initial, forecast, onVi
           )}
           {po.show_offer && o ? (
             <>
+              {o.default_option === 'slow_only' && <Badge tone="cyan">Standby bridge</Badge>}
               <div className="mt-2 text-sm font-semibold text-navy">{o.headline}</div>
               <div className="mt-1 flex gap-1 text-xs">
                 {o.amount_inr > 0 && <button onClick={() => setUpper(false)} className={`rounded-full px-2 py-0.5 ${!upper ? 'bg-navy text-white' : 'bg-white text-slate-600'}`}>Expected need {inr(o.amount_inr)}</button>}

@@ -1,6 +1,6 @@
 import type {
   Analysis, AuditResponse, CheckoutAcceptResult, CheckoutCategory, CheckoutPreapproved, CheckoutResult, ConsentStatus, Economics, EconomicsInput,
-  CollectionsRun, FlexSim, Forecast, NudgeReport, ProactiveOffer, ReviewQueue, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
+  CollectionsRun, FlexSim, Forecast, Ladder, LadderPolicy, NudgeReport, ProactiveOffer, ReviewQueue, FraudGraph, Kfs, KfsAcceptResult, LenderId, MerchantId, Persona, Role, SubjectId,
 } from './types'
 
 /** Error with the HTTP status, so views can show a 403 (RBAC / consent) differently from a crash. */
@@ -116,6 +116,10 @@ export const api = {
   merchantForecast: (id: MerchantId, opening_cash?: number) =>
     request<{ forecast: Forecast; proactive_offer: ProactiveOffer }>('GET', `/api/merchant/${id}/forecast${opening_cash !== undefined ? `?opening_cash=${opening_cash}` : ''}`),
   nudgeReport: () => request<NudgeReport>('GET', '/api/risk/nudges'),
+  ladder: (id: MerchantId) => request<Ladder>('GET', `/api/merchant/${id}/ladder`),
+  ladderPolicy: () => request<LadderPolicy>('GET', '/api/risk/ladder-policy'),
+  demoForceReview: (merchant_id: MerchantId, on: boolean) =>
+    request<{ force_review: boolean }>('POST', '/api/risk/demo/force-review', { merchant_id, on }),
   reviewQueue: () => request<ReviewQueue>('GET', '/api/risk/review-queue'),
   resolveReview: (id: number, outcome: 'CLEAR' | 'DECLINE', note: string) =>
     request<{ case_id: number; outcome: string }>('POST', `/api/risk/review-queue/${id}/resolve`, { outcome, note }),

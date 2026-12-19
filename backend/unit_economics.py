@@ -86,22 +86,6 @@ def _annual(p: dict, pl: dict) -> dict[str, float]:
             "pool_losses": pool_losses, "lender_bears": pool_losses - dlg_pool}
 
 
-def _break_even_loss_rate(p: dict, pds: dict[str, float]) -> float | None:
-    """Loss rate (per loan, after LGD and Flex) at which Paytm's net per loan is 0, scaling the PDs."""
-    def net_at(mult: float) -> tuple[float, float]:
-        pl = _per_loan({**p, "pd_multiplier": mult}, pds)
-        return pl["net"], pl["loss_rate"]
-    lo, hi = 0.0, 200.0
-    if net_at(hi)[0] > 0:
-        return None  # never: DLG caps Paytm's loss below its revenue
-    if net_at(lo)[0] <= 0:
-        return 0.0
-    for _ in range(60):
-        mid = (lo + hi) / 2
-        (lo, hi) = (mid, hi) if net_at(mid)[0] > 0 else (lo, mid)
-    return net_at(lo)[1]
-
-
 def model(p: dict, pd_at) -> dict[str, Any]:
     pds = band_pds(pd_at)
     pl = _per_loan(p, pds)
@@ -141,7 +125,13 @@ def simulate(p: dict, pd_at, scenario: str = "base") -> dict[str, Any]:
     pl, an, pds = m["pl"], m["an"], m["pds"]
     cr = lambda x: round(x / CR, 2)  # noqa: E731
     loans = an["loans"]
-    be = _break_even_loss_rate(q, pds)
+    # ONE definition of net per loan: annual net (after pool-level DLG, cost to serve and allocated scoring) / loans.
+    # The break-even loss rate is solved on that same net.
+    _bm = _solve(lambda m: model({**q, "pd_multiplier": m}, pd_at)["an"]["net"], 1e-4, 200.0)
+    be = model({**q, "pd_multiplier": _bm}, pd_at)["pl"]["loss_rate"] if _bm else None
+    scoring_pl = an["scoring_cost"] / loans if loans else 0.0
+    dlg_pl = an["dlg_pool"] / loans if loans else 0.0
+    net_pl = an["net"] / loans if loans else 0.0
     ann = lambda lr, days: lr * 365 / days * 100  # noqa: E731  per-loan loss → annualised credit cost %
     scen = {}
     for name in SCENARIOS:
@@ -185,10 +175,12 @@ def simulate(p: dict, pd_at, scenario: str = "base") -> dict[str, Any]:
             "all_in_apr_pct": round(pl["all_in_apr"], 2), "within_apr_cap": pl["all_in_apr"] <= APR_CAP_PCT,
             "paytm_fee_share_inr": round(pl["rev_fee"], 2), "paytm_interest_share_inr": round(pl["rev_int"], 2),
             "paytm_collection_fee_inr": round(pl["rev_coll"], 2), "bridge_fee_forgone_inr": round(pl["forgone_bridge_fee"], 2),
-            "dlg_payout_inr": round(pl["dlg_payout"], 2), "cost_to_serve_inr": round(pl["cost_to_serve"], 2),
+            "dlg_payout_inr": round(dlg_pl, 2), "cost_to_serve_inr": round(pl["cost_to_serve"], 2),
+            "scoring_allocated_inr": round(scoring_pl, 2),
             "cost_to_serve_breakdown": {k: round(v * cts_scale, 2) for k, v in CTS_SPLIT.items()},
-            "net_inr": round(pl["net"], 2),
-            "net_margin_bps_of_ticket": round(pl["net"] / q["avg_loan_ticket_inr"] * 10000, 1),
+            "net_inr": round(net_pl, 2),
+            "net_definition": "Net per loan = annual net ÷ loans, after pool-level DLG payout, cost to serve and allocated scoring cost.",
+            "net_margin_bps_of_ticket": round(net_pl / q["avg_loan_ticket_inr"] * 10000, 1),
             "pd_annual_pct": round(pl["pd_annual"] * 100, 2), "pd_per_loan_pct": round(pl["pd_loan"] * 100, 3),
             "expected_loss_rate_pct": round(pl["loss_rate"] * 100, 3),
             "annual_credit_cost_pct": round(pl["loss_rate"] * 365 / q["tenure_days"] * 100, 2),
@@ -202,8 +194,10 @@ def simulate(p: dict, pd_at, scenario: str = "base") -> dict[str, Any]:
             "lender_bears_cr": cr(an["lender_bears"]),
             "paytm_share_of_losses_pct": round(an["dlg_pool"] / an["pool_losses"] * 100, 1) if an["pool_losses"] else 0.0, "cost_to_serve_cr": cr(loans * pl["cost_to_serve"]),
             "scoring_cost_cr": cr(an["scoring_cost"]), "net_cr": cr(an["net"]),
-            "dlg_capital_cr": cr(an["dlg_capital"]),
-            "return_on_dlg_capital_pct": round(an["net"] / an["dlg_capital"] * 100, 1) if an["dlg_capital"] else None,
+            "dlg_deposit_cash_cr": cr(an["dlg_capital"]),
+            "dlg_topup_cash_cr": cr(an["dlg_pool"]),
+            "dlg_cash_note": ("Cash Paytm posts with the lender: a DLG deposit of DLG % × the average outstanding pool, "
+                              "topped up each year by the DLG payouts it absorbs."),
         },
         "waterfall": [
             {"name": "Fee share", "value": cr(loans * pl["rev_fee"])},
@@ -217,8 +211,8 @@ def simulate(p: dict, pd_at, scenario: str = "base") -> dict[str, Any]:
             "loss_rate_pct": round(be * 100, 3) if be is not None else None,
             "current_loss_rate_pct": round(pl["loss_rate"] * 100, 3),
             "headroom_x": round(be / pl["loss_rate"], 2) if be and pl["loss_rate"] else None,
-            "note": ("Loss rate per loan at which Paytm's net per loan reaches zero." if be is not None else
-                     f"Never: Paytm's loss is capped by the DLG at {q['dlg_pct']}% of the ticket, below its revenue per loan."),
+            "note": ("Loss rate per loan at which net per loan (same definition) reaches zero." if be is not None else
+                     f"Never: Paytm's loss is capped by the DLG at {q['dlg_pct']}% of the pool, below its revenue."),
         },
         "scenarios": scen,
         "views": views,
