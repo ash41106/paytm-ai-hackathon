@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="170" viewBox="0 0 1280 170" role="img" aria-label="Key results" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<defs><linearGradient id="c" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0B2E6F"/><stop offset="1" stop-color="#001B4D"/></linearGradient></defs>
+<g transform="translate(8,8)"><rect width="240" height="154" rx="18" fill="url(#c)" stroke="#00BAF2" stroke-opacity="0.35"/>
+<rect x="24" y="22" width="36" height="4" rx="2" fill="#00BAF2"/>
+<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">7 → 0</text>
+<text x="24" y="112" fill="#7FE3FF" font-size="17" font-weight="600">EDI bounces</text>
+<text x="24" y="136" fill="#9FB3D9" font-size="14">Flex-EDI vs fixed, 30 days</text></g>
+<g transform="translate(264,8)"><rect width="240" height="154" rx="18" fill="url(#c)" stroke="#00BAF2" stroke-opacity="0.35"/>
+<rect x="24" y="22" width="36" height="4" rx="2" fill="#00BAF2"/>
+<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">₹0</text>
+<text x="24" y="112" fill="#7FE3FF" font-size="17" font-weight="600">Bridge fee</text>
+<text x="24" y="136" fill="#9FB3D9" font-size="14">offered 2 days before a crunch</text></g>
+<g transform="translate(520,8)"><rect width="240" height="154" rx="18" fill="url(#c)" stroke="#00BAF2" stroke-opacity="0.35"/>
+<rect x="24" y="22" width="36" height="4" rx="2" fill="#00BAF2"/>
+<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">20.27%</text>
+<text x="24" y="112" fill="#7FE3FF" font-size="17" font-weight="600">all-in APR (XIRR)</text>
+<text x="24" y="136" fill="#9FB3D9" font-size="14">checkout credit, fully disclosed</text></g>
+<g transform="translate(776,8)"><rect width="240" height="154" rx="18" fill="url(#c)" stroke="#00BAF2" stroke-opacity="0.35"/>
+<rect x="24" y="22" width="36" height="4" rx="2" fill="#00BAF2"/>
+<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">82/100</text>
+<text x="24" y="112" fill="#7FE3FF" font-size="17" font-weight="600">fraud ring score</text>
+<text x="24" y="136" fill="#9FB3D9" font-size="14">circular trading → BLOCK</text></g>
+<g transform="translate(1032,8)"><rect width="240" height="154" rx="18" fill="url(#c)" stroke="#00BAF2" stroke-opacity="0.35"/>
+<rect x="24" y="22" width="36" height="4" rx="2" fill="#00BAF2"/>
+<text x="24" y="82" fill="#FFFFFF" font-size="44" font-weight="800">248</text>
+<text x="24" y="112" fill="#7FE3FF" font-size="17" font-weight="600">tests passing</text>
+<text x="24" y="136" fill="#9FB3D9" font-size="14">+ smoke &amp; e2e: 0 failures</text></g>
+</svg>

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="250" viewBox="0 0 1280 250" role="img" aria-label="Demo personas" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<g transform="translate(8,8)"><rect width="304" height="234" rx="20" fill="#FFFFFF" stroke="#D8E3F5" stroke-width="2"/>
+<path d="M0 20 A20 20 0 0 1 20 0 H284 A20 20 0 0 1 304 20 V8 H0 Z" fill="#0B8A4F"/>
+<circle cx="52" cy="64" r="30" fill="#0B8A4F"/><text x="52" y="74" text-anchor="middle" fill="#FFF" font-size="28" font-weight="800">R</text>
+<text x="96" y="60" fill="#001B4D" font-size="24" font-weight="800">Ramesh</text>
+<text x="96" y="84" fill="#5A6B8C" font-size="15">Kirana · steady seller</text>
+<text x="24" y="134" fill="#1F2D4D" font-size="16">Score 779 → ₹60,000</text>
+<text x="24" y="162" fill="#1F2D4D" font-size="16">Ladder: next rung shown</text>
+<rect x="24" y="186" width="256" height="30" rx="15" fill="#0B8A4F" fill-opacity="0.12"/>
+<text x="152" y="206" text-anchor="middle" fill="#0B8A4F" font-size="14" font-weight="700">TRUSTED &amp; GROWING</text></g>
+<g transform="translate(328,8)"><rect width="304" height="234" rx="20" fill="#FFFFFF" stroke="#D8E3F5" stroke-width="2"/>
+<path d="M0 20 A20 20 0 0 1 20 0 H284 A20 20 0 0 1 304 20 V8 H0 Z" fill="#0B4BB3"/>
+<circle cx="52" cy="64" r="30" fill="#0B4BB3"/><text x="52" y="74" text-anchor="middle" fill="#FFF" font-size="28" font-weight="800">P</text>
+<text x="96" y="60" fill="#001B4D" font-size="24" font-weight="800">Priya</text>
+<text x="96" y="84" fill="#5A6B8C" font-size="15">Seasonal · lumpy sales</text>
+<text x="24" y="134" fill="#1F2D4D" font-size="16">Score 668 → ₹65,000 Flex</text>
+<text x="24" y="162" fill="#1F2D4D" font-size="16">Crunch in 4 days → Bridge</text>
+<rect x="24" y="186" width="256" height="30" rx="15" fill="#0B4BB3" fill-opacity="0.12"/>
+<text x="152" y="206" text-anchor="middle" fill="#0B4BB3" font-size="14" font-weight="700">RIGHT-MOMENT CREDIT</text></g>
+<g transform="translate(648,8)"><rect width="304" height="234" rx="20" fill="#FFFFFF" stroke="#D8E3F5" stroke-width="2"/>
+<path d="M0 20 A20 20 0 0 1 20 0 H284 A20 20 0 0 1 304 20 V8 H0 Z" fill="#C62828"/>
+<circle cx="52" cy="64" r="30" fill="#C62828"/><text x="52" y="74" text-anchor="middle" fill="#FFF" font-size="28" font-weight="800">V</text>
+<text x="96" y="60" fill="#001B4D" font-size="24" font-weight="800">Vikram</text>
+<text x="96" y="84" fill="#5A6B8C" font-size="15">Circular-trading ring</text>
+<text x="24" y="134" fill="#1F2D4D" font-size="16">Score 303 · fraud 82/100</text>
+<text x="24" y="162" fill="#1F2D4D" font-size="16">4 time-ordered loops</text>
+<rect x="24" y="186" width="256" height="30" rx="15" fill="#C62828" fill-opacity="0.12"/>
+<text x="152" y="206" text-anchor="middle" fill="#C62828" font-size="14" font-weight="700">BLOCKED WITH PROOF</text></g>
+<g transform="translate(968,8)"><rect width="304" height="234" rx="20" fill="#FFFFFF" stroke="#D8E3F5" stroke-width="2"/>
+<path d="M0 20 A20 20 0 0 1 20 0 H284 A20 20 0 0 1 304 20 V8 H0 Z" fill="#E07A00"/>
+<circle cx="52" cy="64" r="30" fill="#E07A00"/><text x="52" y="74" text-anchor="middle" fill="#FFF" font-size="28" font-weight="800">A</text>
+<text x="96" y="60" fill="#001B4D" font-size="24" font-weight="800">Arjun</text>
+<text x="96" y="84" fill="#5A6B8C" font-size="15">Consumer at checkout</text>
+<text x="24" y="134" fill="#1F2D4D" font-size="16">₹12,000 bill, ₹4,000 now</text>
+<text x="24" y="162" fill="#1F2D4D" font-size="16">₹8,000 credit · 20.27%</text>
+<rect x="24" y="186" width="256" height="30" rx="15" fill="#E07A00" fill-opacity="0.12"/>
+<text x="152" y="206" text-anchor="middle" fill="#E07A00" font-size="14" font-weight="700">MOMENT OF NEED</text></g>
+</svg>
