@@ -30,3 +30,7 @@
 ## From F8 round 3 (passed at 90)
 - Use one "net per loan" definition (scoring cost included or excluded) and label it.
 - Replace "return on DLG capital" with the DLG top-up cash needed.
+
+## From F9 round 3 (passed at 92)
+- Label the ladder on-time stat as "modelled collections".
+- Make the what-if score default to the current score.
