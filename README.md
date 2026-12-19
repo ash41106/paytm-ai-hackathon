@@ -58,7 +58,7 @@ All figures below come from `docs/demo_numbers.md` (generated from the live API 
 |---|---|---|
 | **Ramesh**, Gurugram kirana | ₹1.66L/mo GMV, 73% of sales from repeat customers, 88/90 days | Score **779** → eligible with partner NBFCs (indicative) for **₹60,000**; no crunch; ladder at Entry |
 | **Priya**, Jaipur electronics | ₹2.8L/mo average, off-season now | Score **668** → ₹65K Flex-EDI: **7 fixed bounces → 0** in the last 30 days; crunch in 4 days → **₹36,000 no-fee Bridge**; ladder paused |
-| **Vikram**, Noida "trader" | Collections round-tripped with 5 handles | Fraud **82/100 BLOCK**, **4 time-ordered loops** → rejected with proof |
+| **Vikram**, Noida "trader" | Collections round-tripped through 4 loops | Fraud **82/100 BLOCK**, **4 time-ordered loops** → rejected with proof |
 | **Arjun**, Bengaluru salaried | ₹55k salary, ₹4,800 balance | Shortfall detected at checkout → "Pay in 3" in a few ms: ₹4,000 today + ₹8,000 credit, ₹120 fee, all-in APR 20.27% (XIRR), hash-bound KFS + UPI-Autopay mandate |
 
 ## 3-minute judge demo
