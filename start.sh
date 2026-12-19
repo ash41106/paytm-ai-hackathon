@@ -2,6 +2,7 @@
 # Paytm PulseCredit: launches the backend (8000) and frontend (5173). Ctrl+C stops both.
 set -e
 cd "$(dirname "$0")"
+export PULSE_DEMO_DATE="${PULSE_DEMO_DATE:-2026-12-19}"
 PY=python3; command -v $PY >/dev/null || PY=python
 if [ -d backend/.venv/Scripts ]; then VPY=backend/.venv/Scripts/python; else VPY=backend/.venv/bin/python; fi
 if [ ! -x "$VPY" ] && [ ! -f "$VPY.exe" ]; then

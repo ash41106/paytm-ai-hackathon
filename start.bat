@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if not defined PULSE_DEMO_DATE set PULSE_DEMO_DATE=2026-12-19
 echo === Paytm PulseCredit: starting backend (8000) and frontend (5173) ===
 
 if not exist backend\.venv\Scripts\python.exe (
